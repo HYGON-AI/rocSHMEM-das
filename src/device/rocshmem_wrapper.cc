@@ -33,6 +33,7 @@
  * - RMA: put/get/p/g + variants (wave, wg, nbi)
  * - AMO: standard, extended, bitwise
  * - Sync: wait_until variants, test
+ * - Collectives: alltoall (typed wg)
  * - Signal: put_signal variants
  * - others
  *
@@ -1287,6 +1288,20 @@ ROCSHMEM_DEVICE_API int rocshmem_tile_broadcast_wg(
   return rocshmem::rocshmem_tile_broadcast_wg_internal(
       team, dst_data, src_data, dst_strides, src_strides,
       start_coord, boundary, ndim, element_size, pe_root, flags);
+}
+
+// Collective - Alltoall (ctx untyped mem wg)
+ROCSHMEM_DEVICE_API void rocshmem_ctx_alltoallmem_wg(
+    rocshmem_ctx_t ctx, rocshmem_team_t team,
+    void *dest, const void *source, int nelems) {
+  rocshmem::rocshmem_ctx_alltoallmem_wg(ctx, team, dest, source, nelems);
+}
+
+// Collective - Broadcast (ctx untyped mem wg)
+ROCSHMEM_DEVICE_API void rocshmem_ctx_broadcastmem_wg(
+    rocshmem_ctx_t ctx, rocshmem_team_t team,
+    void *dest, const void *source, int nelems, int PE_root) {
+  rocshmem::rocshmem_ctx_broadcastmem_wg(ctx, team, dest, source, nelems, PE_root);
 }
 
 // Collective - SUM Reduce
