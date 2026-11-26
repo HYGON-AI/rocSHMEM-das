@@ -25,6 +25,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       run_ci: ${{ steps.decide.outputs.run_ci }}
+      image: ${{ steps.image.outputs.image }}
     steps:
       - name: Decide whether this event may run rocSHMEM CI
         id: decide
@@ -89,55 +90,71 @@ jobs:
           echo "rocSHMEM CI requested: ${run_ci} (event=${EVENT_NAME}, action=${EVENT_ACTION}, label=${EVENT_LABEL}, actor=${INITIAL_ACTOR}, triggering_actor=${ACTOR}, same_repo=${IS_SAME_REPO})"
           echo "run_ci=${run_ci}" >> "${GITHUB_OUTPUT}"
 
-  build-and-test:
-    name: Test (${{ github.event_name == 'schedule' && 'full' || 'standard' }})
+      - name: Resolve the CI build and worker image
+        if: steps.decide.outputs.run_ci == 'true'
+        id: image
+        shell: bash
+        env:
+          HARBOR_SITE: ${{ vars.HARBOR_SITE }}
+          DTK_VERSION: ${{ vars.DTK_VERSION }}
+          DTK_PYTHON_VERSION: ${{ vars.PYTHON_VERSION }}
+          IMAGE_NAME: ${{ vars.IMAGE_NAME }}
+        run: |
+          set -euo pipefail
+          : "${HARBOR_SITE:?missing HARBOR_SITE}"
+          if [[ ! "$DTK_VERSION" =~ ^[0-9]{4}$ ]]; then
+            echo '::error::DTK_VERSION must contain four digits (for example, 2610).'
+            exit 1
+          fi
+          if [[ ! "$DTK_PYTHON_VERSION" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            echo '::error::PYTHON_VERSION must look like 3.12.'
+            exit 1
+          fi
+          if [[ ! "$IMAGE_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo '::error::IMAGE_NAME must be a bare image name such as rockylinux8.6.'
+            exit 1
+          fi
+          echo "image=${HARBOR_SITE%/}/hcu/base/dtk:${DTK_VERSION:0:2}.${DTK_VERSION:2:2}-${IMAGE_NAME}-py${DTK_PYTHON_VERSION}" >> "$GITHUB_OUTPUT"
+
+  build-package:
+    name: Build CI package
     needs: authorize
     if: needs.authorize.outputs.run_ci == 'true'
-    concurrency:
-      group: rocshmem-hygon-github-nmz1-nmz2-pr-${{ github.event.pull_request.number || 'maintenance' }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request_target' && github.event.action != 'labeled' }}
-    runs-on: [self-hosted, Linux, X64, ci, nmz1, bw1100]
-    timeout-minutes: 360
+    outputs:
+      image: ${{ needs.authorize.outputs.image }}
+      package_artifact: ${{ steps.package.outputs.artifact }}
+    runs-on: hygon-build
+    timeout-minutes: 120
+    container:
+      image: ${{ needs.authorize.outputs.image }}
     env:
-      HARBOR_SITE: ${{ vars.HARBOR_SITE }}
-      DTK_VERSION: ${{ vars.DTK_VERSION }}
-      DTK_PYTHON_VERSION: ${{ vars.PYTHON_VERSION }}
-      # Image name portion of the DTK tag (for example, rockylinux8.6); change
-      # this repository variable to switch to another Rocky Linux 8.6 image.
-      IMAGE_NAME: ${{ vars.IMAGE_NAME }}
       PIP_INDEX_URL: https://mirrors.ustc.edu.cn/pypi/simple
       SHCA_TOOLS_RPM_BASE_URL: ${{ vars.SHCA_TOOLS_RPM_BASE_URL }}
       ROCSHMEM_CI_ROCKY_REPO: https://mirrors.ustc.edu.cn/rocky/8
-      ROCSHMEM_CI_PRIMARY_HOST: github-nmz1
-      ROCSHMEM_CI_SECONDARY_HOST: github-nmz2
-      ROCSHMEM_CI_PRIMARY_IP: 10.17.1.1
-      ROCSHMEM_CI_SECONDARY_IP: 10.17.1.2
-      ROCSHMEM_CI_REMOTE_USER: github
-      ROCSHMEM_CI_GID_INDEX: "3"
-      ROCSHMEM_CI_PRIMARY_NIC: mlx5_6
-      ROCSHMEM_CI_PRIMARY_NIC_INDEX: "6"
-      ROCSHMEM_CI_SECONDARY_NIC: mlx5_0
-      ROCSHMEM_CI_SECONDARY_NIC_INDEX: "0"
-      ROCSHMEM_CI_SETUP_TIMEOUT: "3600"
-      ROCSHMEM_CI_TEST_TIMEOUT: "18000"
-      ROCSHMEM_CI_LOCK_TIMEOUT: "900"
-      ROCSHMEM_CI_PORT_RANGE_MIN: "20000"
-      ROCSHMEM_CI_PORT_RANGE_MAX: "29999"
     steps:
+      - name: Checkout the workflow revision for packaging
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: ci-control
+          persist-credentials: false
+
       - name: Checkout the tree under test
-        uses: actions/checkout@v4.4.0
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: ${{ github.repository }}
           ref: >-
             ${{ github.event_name == 'pull_request_target' &&
-                format('refs/pull/{0}/merge', github.event.pull_request.number) || github.ref }}
+                format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
+          path: source
           allow-unsafe-pr-checkout: true
           persist-credentials: false
-          submodules: recursive
+          fetch-depth: 0
 
       - name: Verify the checkout is the current PR merge commit
         if: github.event_name == 'pull_request_target'
         shell: bash
+        working-directory: source
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -157,51 +174,119 @@ jobs:
           printf 'Testing merge commit %s (PR head %s merged into %s)\n' \
             "$(git rev-parse HEAD)" "${PR_HEAD_SHA}" "${BASE_REF}"
 
-      - name: Configure DTK image and pip index
+      - name: Build and verify the CI package
+        id: package
         shell: bash
         run: |
-          set -euo pipefail
-          : "${HARBOR_SITE:?missing HARBOR_SITE}"
-          : "${DTK_PYTHON_VERSION:?missing repository variable PYTHON_VERSION}"
-          : "${IMAGE_NAME:?missing repository variable IMAGE_NAME}"
-          if [[ ! "$DTK_VERSION" =~ ^[0-9]{4}$ ]]; then
-            echo '::error::DTK_VERSION must contain four digits (for example, 2610).'
-            exit 1
-          fi
-          if [[ ! "$DTK_PYTHON_VERSION" =~ ^[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Repository variable PYTHON_VERSION must look like 3.12 (got '${DTK_PYTHON_VERSION}')."
-            exit 1
-          fi
-          if [[ ! "$IMAGE_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
-            echo "::error::Repository variable IMAGE_NAME must be a bare image name such as rockylinux8.6 (got '${IMAGE_NAME}')."
-            exit 1
-          fi
-          {
-            echo "ROCSHMEM_CI_IMAGE=${HARBOR_SITE%/}/hcu/base/dtk:${DTK_VERSION:0:2}.${DTK_VERSION:2:2}-${IMAGE_NAME}-py${DTK_PYTHON_VERSION}"
-          } >> "$GITHUB_ENV"
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/rocshmem-logs"
+          (
+            ROCSHMEM_PACKAGE_SHA="$(git -C source rev-parse HEAD)"
+            export ROCSHMEM_PACKAGE_SHA
+            export ROCSHMEM_PACKAGE_BUNDLE="$RUNNER_TEMP/rocshmem-source.bundle"
+            export ROCSHMEM_PACKAGE_OUTPUT="$RUNNER_TEMP/rocshmem-packages"
+            git -C source bundle create "$ROCSHMEM_PACKAGE_BUNDLE" HEAD
+            bash ci-control/scripts/ci/prepare_env.sh
+            bash ci-control/scripts/ci/build_package.sh
+            cd "$ROCSHMEM_PACKAGE_OUTPUT"
+            sha256sum --check --strict SHA256SUMS
+          ) 2>&1 | tee "$RUNNER_TEMP/rocshmem-logs/build.log"
+          echo "artifact=rocshmem-ci-package-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the CI package for both test workers
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.package.outputs.artifact }}
+          path: ${{ runner.temp }}/rocshmem-packages/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rocshmem-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rocshmem-logs
+          if-no-files-found: warn
+          retention-days: 14
+
+  build-and-test:
+    name: Test (${{ github.event_name == 'schedule' && 'full' || inputs.suite || 'standard' }})
+    needs: build-package
+    concurrency:
+      group: rocshmem-multinode-k8s
+      cancel-in-progress: false
+    runs-on: ${{ vars.ROCSHMEM_K8S_RUNNER || 'hygon-bw1100-16card' }}
+    # This self-hosted job stays active while the Volcano job waits for both nodes.
+    timeout-minutes: 7200
+    container:
+      image: ${{ vars.ROCSHMEM_K8S_DISPATCHER_IMAGE || '10.16.1.152:5000/hcu/base/dtk:26.10-rockylinux8.6-py3.12' }}
+    env:
+      MN_IMAGE: ${{ needs.build-package.outputs.image }}
+      PIP_INDEX_URL: https://mirrors.ustc.edu.cn/pypi/simple
+      SHCA_TOOLS_RPM_BASE_URL: ${{ vars.SHCA_TOOLS_RPM_BASE_URL }}
+      ROCSHMEM_CI_ROCKY_REPO: https://mirrors.ustc.edu.cn/rocky/8
+      ROCSHMEM_CI_GID_INDEX: "3"
+      MN_TIMEOUT: "20700"
+      ROCSHMEM_CI_TEST_TIMEOUT: "16200"
+    steps:
+      - name: Checkout the workflow revision for Kubernetes dispatch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: ci-control
+          persist-credentials: false
 
       - name: Select test suite
         shell: bash
+        env:
+          REQUESTED_SUITE: ${{ inputs.suite || 'standard' }}
         run: |
           set -Eeuo pipefail
           suite=standard
           if [[ "${GITHUB_EVENT_NAME}" == schedule ]]; then
             suite=full
           elif [[ "${GITHUB_EVENT_NAME}" == workflow_dispatch ]]; then
-            suite="${{ inputs.suite }}"
+            suite="$REQUESTED_SUITE"
           fi
-          echo "ROCSHMEM_CI_SUITE=${suite}" >> "${GITHUB_ENV}"
+          echo "MN_SUITE=${suite}" >> "${GITHUB_ENV}"
 
-      - name: Build and run rocSHMEM tests
+      - name: Download the CI package
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.build-package.outputs.package_artifact }}
+          path: ${{ runner.temp }}/rocshmem-packages
+
+      - name: Install the CI package and run rocSHMEM tests
         shell: bash
         run: |
           set -Eeuo pipefail
-          export ROCSHMEM_CI_LOG_DIR="${RUNNER_TEMP}/rocshmem-logs/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          bash scripts/ci/run_multi_node_ci.sh
+          export MN_NAME="rocshmem-${GITHUB_REPOSITORY_ID}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-test"
+          export MN_STAGE="/ci_public/mn/${MN_NAME}"
+          export MN_LOG_DIR="${RUNNER_TEMP}/rocshmem-logs"
+          mkdir -p /ci_public/mn "$MN_LOG_DIR"
+          mkdir "$MN_STAGE"
+          package_dir="$RUNNER_TEMP/rocshmem-packages"
+          (cd "$package_dir" && sha256sum --check --strict SHA256SUMS)
+          cp ci-control/scripts/ci/{prepare_env,test_cross_node}.sh "$MN_STAGE/"
+          mv -T -- "$package_dir" "$MN_STAGE/packages"
+          export MN_PACKAGE_DIR="$MN_STAGE/packages"
+          exec bash ci-control/scripts/ci/test_cross_node.sh dispatch
 
-      - name: Upload build and test logs
+      - name: Remove the shared CI package
         if: always()
-        uses: actions/upload-artifact@v4
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          package_dir="/ci_public/mn/rocshmem-${GITHUB_REPOSITORY_ID}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-test/packages"
+          if [[ -d "$package_dir" ]]; then
+            rm -f -- "$package_dir"/*.run "$package_dir/SHA256SUMS" "$package_dir/build-info.txt"
+            rmdir -- "$package_dir"
+          fi
+
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rocshmem-hygon-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/rocshmem-logs
@@ -211,7 +296,7 @@ jobs:
   ci-gate:
     name: CI Gate
     if: always()
-    needs: [authorize, build-and-test]
+    needs: [authorize, build-package, build-and-test]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -220,6 +305,7 @@ jobs:
         env:
           AUTHORIZE_RESULT: ${{ needs.authorize.result }}
           RUN_CI: ${{ needs.authorize.outputs.run_ci }}
+          BUILD_RESULT: ${{ needs.build-package.result }}
           TEST_RESULT: ${{ needs.build-and-test.result }}
           EVENT_LABEL: ${{ github.event.label.name || '' }}
           ACTOR: ${{ github.triggering_actor }}
