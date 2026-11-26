@@ -6,10 +6,11 @@ set -eu
 
 default_prefix="/opt/rocshmem"
 prefix="${ROCSHMEM_INSTALL_PREFIX:-$default_prefix}"
+update_profile=true
 
 usage() {
     cat <<EOF
-Usage: $0 [--prefix PATH] [--help]
+Usage: $0 [--prefix PATH] [--no-profile] [--help]
 
 Install rocSHMEM @VERSION_STRING@ into PATH.
 The default installation path is $default_prefix.
@@ -25,6 +26,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --prefix=*)
             prefix=${1#--prefix=}
+            shift
+            ;;
+        --no-profile)
+            update_profile=false
             shift
             ;;
         -h|--help)
@@ -152,7 +157,11 @@ chmod 644 "$install_marker"
 
 # Prefer a system-wide profile fragment for privileged installations. For a
 # user installation, add an idempotent source line to that user's ~/.profile.
-if [ -d /etc/profile.d ] && [ -w /etc/profile.d ]; then
+if [ "$update_profile" = false ]; then
+    active_env_script=$env_script
+    profile_file=
+    profile_line=
+elif [ -d /etc/profile.d ] && [ -w /etc/profile.d ]; then
     cp "$env_script" /etc/profile.d/rocshmem.sh
     chmod 644 /etc/profile.d/rocshmem.sh
     active_env_script=/etc/profile.d/rocshmem.sh
