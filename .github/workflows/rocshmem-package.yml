@@ -15,15 +15,14 @@ concurrency:
 
 jobs:
   package:
-    name: Package merged commit (dtk${{ matrix.dtk.version }}, py${{ matrix.dtk.python }}, ${{ matrix.variant }})
+    name: Package merged commit (dtk${{ matrix.dtk.version }}, py${{ matrix.dtk.python }})
     runs-on: [self-hosted, Linux, X64, ci, nmz1, bw1100]
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      # Both variants publish on nmz1 and share its cross-node CI lock.
+      # Both DTK builds publish on nmz1 and share its cross-node CI lock.
       max-parallel: 1
       matrix:
-        variant: [mlx5, shca]
         # One entry per supported DTK; each pairs a version with the Python
         # version baked into its image. Versions, Python and the image name
         # all come from repository variables, so moving to a new image never
@@ -43,12 +42,10 @@ jobs:
       # link against newer glibc/libstdc++ and do not run on Rocky 8.6, while
       # Rocky 8.6 builds run on both images.
       IMAGE_NAME: ${{ vars.IMAGE_NAME }}
-      ROCSHMEM_PACKAGE_VARIANT: ${{ matrix.variant }}
       PIP_INDEX_URL: https://mirrors.ustc.edu.cn/pypi/simple
       SHCA_TOOLS_RPM_BASE_URL: ${{ vars.SHCA_TOOLS_RPM_BASE_URL }}
       ROCSHMEM_CI_ROCKY_REPO: https://mirrors.ustc.edu.cn/rocky/8
       ROCSHMEM_PACKAGE_SHA: ${{ github.sha }}
-      ROCSHMEM_PACKAGE_HOST_DIR: /ci/github_ci_packages/rocshmem
     steps:
       - name: Checkout the exact merged commit
         uses: actions/checkout@v4
@@ -78,21 +75,51 @@ jobs:
           fi
           {
             echo "ROCSHMEM_CI_IMAGE=${HARBOR_SITE%/}/hcu/base/dtk:${DTK_VERSION:0:2}.${DTK_VERSION:2:2}-${IMAGE_NAME}-py${DTK_PYTHON_VERSION}"
-            echo "ROCSHMEM_PACKAGE_ROOT=$RUNNER_TEMP/rocshmem-run/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-dtk$DTK_VERSION-$ROCSHMEM_PACKAGE_VARIANT"
+            echo "ROCSHMEM_PACKAGE_ROOT=$RUNNER_TEMP/rocshmem-run/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-dtk$DTK_VERSION"
           } >> "$GITHUB_ENV"
 
       - name: Build and validate RUN in a fresh container
         shell: bash
-        env:
-          ROCSHMEM_PACKAGE_DTK_VERSION: ${{ matrix.dtk.version }}
         run: |
           set -Eeuo pipefail
-          bash scripts/ci/upload_package.sh
+          bash scripts/ci/build_package.sh
 
-      - name: Save RUN and provenance (host publishing happens in the build step)
+      - name: Publish the verified RUN on the host
+        shell: bash
+        env:
+          ROCSHMEM_PACKAGE_HOST_DIR: /ci/github_ci_packages/rocshmem
+        run: |
+          set -Eeuo pipefail
+          cd "$ROCSHMEM_PACKAGE_ROOT/packages"
+          shopt -s nullglob
+          packages=(./*.run)
+          [[ "${#packages[@]}" -eq 1 ]] || {
+            echo 'ERROR: expected exactly one RUN package' >&2; exit 1;
+          }
+          sha256sum --check --strict SHA256SUMS
+
+          exec 9>/tmp/mooncake-hcu-cross-node.lock
+          flock -w 900 9 || { echo 'ERROR: timed out waiting for nmz1 CI lock'; exit 1; }
+          mkdir -p -- "$ROCSHMEM_PACKAGE_HOST_DIR"
+          package_name="${packages[0]##*/}"
+          host_package="$ROCSHMEM_PACKAGE_HOST_DIR/$package_name"
+          [[ ! -e "$host_package" && ! -L "$host_package" ]] || {
+            echo "ERROR: refusing to overwrite existing host package: $host_package" >&2; exit 1;
+          }
+          host_copy_temp="$(mktemp "$ROCSHMEM_PACKAGE_HOST_DIR/.$package_name.tmp-XXXXXX")"
+          trap 'rm -f -- "$host_copy_temp"' EXIT
+          cp -- "${packages[0]}" "$host_copy_temp"
+          chmod 0755 "$host_copy_temp"
+          cmp -- "${packages[0]}" "$host_copy_temp"
+          mv -T -- "$host_copy_temp" "$host_package"
+          printf 'host_package_path=%s\n' "$host_package" >> build-info.txt
+          sha256sum "$host_package"
+          echo "Host package published: $host_package"
+
+      - name: Save RUN and provenance
         uses: actions/upload-artifact@v4
         with:
-          name: rocshmem-run-dtk${{ matrix.dtk.version }}-${{ matrix.variant }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: rocshmem-run-dtk${{ matrix.dtk.version }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.ROCSHMEM_PACKAGE_ROOT }}/packages/
           if-no-files-found: error
           retention-days: 30
@@ -101,7 +128,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rocshmem-run-logs-dtk${{ matrix.dtk.version }}-${{ matrix.variant }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: rocshmem-run-logs-dtk${{ matrix.dtk.version }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.ROCSHMEM_PACKAGE_ROOT }}/logs/
           if-no-files-found: warn
           retention-days: 14
