@@ -235,3 +235,24 @@ spec:
 - 2×8 卡、反亲和、gang、跨机 ssh、双端构建（约 15 分钟）、跨机 mpirun、`run_ctest.sh standard` 83 用例执行、日志归档：**全部跑通，且在不同存储上复现两次**。
 - `ipc` 后端：83/83 通过。
 - `gda` 后端：76/83 失败（`Failed to lock memory pool … 0x1008`）。该失败在裸机上用现有 CI 的 `docker run` 参数（`--privileged --ulimit memlock=-1:-1 --ipc=host --network=host`）+ 同一镜像 + 同一二进制**同样复现**，与本 PR 的 K8s 实现无关。
+
+## 8. 触发控制与上线前验收条件
+
+入口 pod 持有调度凭据（可建 Volcano Job、删 pod、读日志），worker 又是 privileged，
+因此**不能让任意 PR 触发**。本 PR 的 workflow 有两道限制：
+
+- 只保留 `workflow_dispatch`（手动）和 `pull_request: types: [labeled]`；
+- job 级闸门要求：同仓库提交 + 标签为 `ci-k8s-multinode` + actor 在
+  `vars.MULTINODE_TRIGGER_ACTORS` 白名单内（未配置时回退到单一账号）。
+
+建议正式切换前还要补齐（这些是**验收条件**，不是可选优化）：
+
+| 项 | 最低验收标准 |
+|---|---|
+| 调度权限隔离 | PR 可改测试代码，但不能指挥持凭据的进程；脚本应固定从默认分支的固定 SHA 取，不从 PR 树取 |
+| worker 权限与存储 | worker 不挂 ServiceAccount token；SSH 私钥不落共享盘；每个 run 目录互相不可见 |
+| 取消/重跑回收 | 运行中取消一次，确认 16 张卡全部释放；重跑不读到上一轮的残留文件 |
+| 规格与超时 | 只开放 BW1100 双机 × 8 卡；资源不足时在约定时间内失败退出，不无限 Pending |
+| 跨机正确性 | 至少一个用例证明两个**不同节点**的 HCU 真实交换数据且结果正确（`-noverif` 的用例不算） |
+
+注意：`ipc` 套件是同机多 rank（日志里两个 rank 都在同一节点），不能作为跨机验收依据。

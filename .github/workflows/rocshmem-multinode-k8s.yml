@@ -5,10 +5,7 @@ name: rocSHMEM multi-node (K8s)
 #   - 真正干活的是 2 个 worker Pod，每个独占一台整机（申请满 8 卡 + 反亲和）
 #   - 因此 2×8 = 双机 16 卡；不要用"申请 4 卡"的形态，卡是整机暴露的
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/rocshmem-multinode-k8s.yml'
-      - 'scripts/ci/run_multi_node_ci_k8s.sh'
+  # 受控运行：默认只能手动触发；PR 侧必须由受信人员给指定标签才会跑
   workflow_dispatch:
     inputs:
       suite:
@@ -22,6 +19,16 @@ on:
       cards_per_node:
         description: cards per node (must equal 8 = whole node)
         default: "8"
+  pull_request:
+    types: [labeled]
+    paths:
+      - '.github/workflows/rocshmem-multinode-k8s.yml'
+      - 'scripts/ci/run_multi_node_ci_k8s.sh'
+
+# 同一时刻只允许一个双机任务，避免两组 worker 抢同样的整机
+concurrency:
+  group: rocshmem-multinode-k8s
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -29,6 +36,14 @@ permissions:
 jobs:
   multinode:
     name: multi-node (hygon-bw1100-16card)
+    # 安全闸门：dispatch 可手动跑；PR 必须是同仓库提交、且由受信人员打了
+    # ci-k8s-multinode 标签。入口 pod 持有调度凭据，不能让任意 PR 触发。
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+       github.event.label.name == 'ci-k8s-multinode' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       contains(fromJSON(vars.MULTINODE_TRIGGER_ACTORS || '["lvj-repox"]'), github.actor))
     runs-on: hygon-bw1100-16card
     timeout-minutes: 360
     container:
@@ -42,6 +57,14 @@ jobs:
       ROCSHMEM_CI_GID_INDEX: "3"
       ROCSHMEM_CI_SETUP_TIMEOUT: "3600"
     steps:
+      - name: Record trigger context
+        shell: bash
+        run: |
+          echo "event=${{ github.event_name }} actor=${{ github.actor }}"
+          echo "ref=${{ github.ref }} sha=${{ github.sha }}"
+          echo "pr=${{ github.event.pull_request.number }} label=${{ github.event.label.name }}"
+          echo "head_repo=${{ github.event.pull_request.head.repo.full_name }}"
+
       - name: Checkout the tree under test
         uses: actions/checkout@v4
         with:
