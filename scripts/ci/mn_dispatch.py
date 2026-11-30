@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""多机 CI 调度器：在 ci-multinode 里创建 Volcano Job（N 个 1-replica task），
+等待完成，收集各 Pod 日志，清理，返回退出码。
+
+环境变量：
+  MN_NODES              节点数（默认 2）
+  MN_CARDS_PER_NODE     每节点卡数（默认 8）
+  MN_IMAGE              工作镜像
+  MN_CMD                每个节点执行的命令（bash -lc）
+  MN_TIMEOUT            等待秒数（默认 3600）
+  MN_NAME               Job 名（默认自动）
+  MN_NAMESPACE          目标命名空间（默认 ci-multinode）
+"""
+import json
+import os
+import ssl
+import sys
+import time
+import urllib.request
+
+API = os.environ.get("KUBE_API", "https://kubernetes.default.svc")
+SA = "/var/run/secrets/kubernetes.io/serviceaccount"
+TOKEN = open(os.path.join(SA, "token")).read().strip()
+CTX = ssl.create_default_context(cafile=os.path.join(SA, "ca.crt"))
+
+NS = os.environ.get("MN_NAMESPACE", "ci-multinode")
+NODES = int(os.environ.get("MN_NODES") or 2)
+CARDS = int(os.environ.get("MN_CARDS_PER_NODE") or 8)
+IMAGE = os.environ.get("MN_IMAGE", "")
+CMD = os.environ.get("MN_CMD", "")
+TIMEOUT = int(os.environ.get("MN_TIMEOUT") or 3600)
+NAME = os.environ.get("MN_NAME", "mn-%d" % int(time.time()))
+MASTER = "%s-w0.%s-headless.%s.svc.cluster.local" % (NAME, NAME, NS)
+
+
+def api(path, method="GET", body=None, raw=False):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        API + path, data=data, method=method,
+        headers={"Authorization": "Bearer " + TOKEN,
+                 "Accept": "application/json",
+                 "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60, context=CTX) as r:
+        payload = r.read()
+        if raw:
+            return payload.decode("utf-8", "replace")
+        return json.loads(payload or b"{}")
+
+
+def task(i):
+    return {
+        "name": "w%d" % i,
+        "replicas": 1,
+        "template": {
+            "metadata": {"labels": {"app": NAME}},
+            "spec": {
+                "hostname": "%s-w%d" % (NAME, i),
+                "subdomain": "%s-headless" % NAME,
+                "hostNetwork": True,
+                "dnsPolicy": "ClusterFirstWithHostNet",
+                "restartPolicy": "Never",
+                "nodeSelector": {
+                    "ci.hygon.cn/hcu-model": "bw1100",
+                    "ci.hygon.cn/hcu-health": "ok",
+                },
+                "tolerations": [{"operator": "Exists"}],
+                "affinity": {"podAntiAffinity": {
+                    "requiredDuringSchedulingIgnoredDuringExecution": [{
+                        "labelSelector": {"matchLabels": {"app": NAME}},
+                        "topologyKey": "kubernetes.io/hostname",
+                    }],
+                }},
+                "containers": [{
+                    "name": "c",
+                    "image": IMAGE,
+                    "securityContext": {"privileged": True},
+                    "env": [
+                        {"name": "NODE_RANK", "value": str(i)},
+                        {"name": "WORLD_NODES", "value": str(NODES)},
+                        {"name": "MASTER_ADDR", "value": MASTER},
+                        {"name": "NCCL_IB_HCA", "value": "mlx5_0"},
+                        {"name": "HSA_FORCE_FINE_GRAIN_PCIE", "value": "1"},
+                        {"name": "MN_NAME", "value": NAME},
+                        {"name": "MY_POD_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}},
+                        {"name": "MN_SUBDOMAIN", "value": "%s-headless" % NAME},
+                        {"name": "MN_NAMESPACE", "value": NS},
+                        {"name": "MN_CARDS", "value": str(CARDS)},
+                        {"name": "MN_RUN_ID", "value": os.environ.get("MN_RUN_ID", "")},
+                        {"name": "MN_SUITE", "value": os.environ.get("MN_SUITE", "")},
+                        {"name": "MN_SRC", "value": os.environ.get("MN_SRC", "")},
+                    ],
+                    "command": ["bash", "-lc", CMD],
+                    "resources": {
+                        "requests": {"cpu": "32", "memory": "64Gi",
+                                     "hygon.com/hcu": str(CARDS),
+                                     "rdma/hca_shared_devices_a": "1"},
+                        "limits": {"cpu": "64", "memory": "192Gi",
+                                   "hygon.com/hcu": str(CARDS),
+                                   "rdma/hca_shared_devices_a": "1"},
+                    },
+                    "volumeMounts": [
+                        {"name": "ci-public", "mountPath": "/ci_public"},
+                        {"name": "shm", "mountPath": "/dev/shm"},
+                    ],
+                }],
+                "volumes": [
+                    {"name": "ci-public", "persistentVolumeClaim": {"claimName": "ci-public"}},
+                    {"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": "32Gi"}},
+                ],
+            },
+        },
+    }
+
+
+def main():
+    if not IMAGE or not CMD:
+        sys.exit("MN_IMAGE / MN_CMD 必须设置")
+    print("[dispatcher] job=%s nodes=%d cards/node=%d image=%s" % (NAME, NODES, CARDS, IMAGE), flush=True)
+
+    api("/api/v1/namespaces/%s/services" % NS, "POST", {
+        "apiVersion": "v1", "kind": "Service",
+        "metadata": {"name": "%s-headless" % NAME, "namespace": NS},
+        "spec": {"clusterIP": "None", "selector": {"app": NAME},
+                 "ports": [{"name": "rdzv", "port": 29511}]},
+    })
+    api("/apis/batch.volcano.sh/v1alpha1/namespaces/%s/jobs" % NS, "POST", {
+        "apiVersion": "batch.volcano.sh/v1alpha1", "kind": "Job",
+        "metadata": {"name": NAME, "namespace": NS},
+        "spec": {
+            "minAvailable": NODES,
+            "schedulerName": "volcano",
+            "queue": os.environ.get("MN_QUEUE", "ci-hcu"),
+            "tasks": [task(i) for i in range(NODES)],
+        },
+    })
+    print("[dispatcher] submitted", flush=True)
+
+    deadline = time.time() + TIMEOUT
+    phase = ""
+    while time.time() < deadline:
+        st = api("/apis/batch.volcano.sh/v1alpha1/namespaces/%s/jobs/%s" % (NS, NAME))
+        phase = (st.get("status") or {}).get("state", {}).get("phase", "")
+        pods = api("/api/v1/namespaces/%s/pods?labelSelector=app=%s" % (NS, NAME))
+        states = [(p["metadata"]["name"], p["status"].get("phase")) for p in pods.get("items", [])]
+        print("[dispatcher] phase=%s pods=%s" % (phase, states), flush=True)
+        if phase in ("Completed", "Failed", "Aborted"):
+            break
+        time.sleep(15)
+
+    rc = 0 if phase == "Completed" else 1
+    pods = api("/api/v1/namespaces/%s/pods?labelSelector=app=%s" % (NS, NAME))
+    for p in sorted(pods.get("items", []), key=lambda x: x["metadata"]["name"]):
+        pn = p["metadata"]["name"]
+        print("[log] ===== %s (%s)" % (pn, p["status"].get("phase")), flush=True)
+        try:
+            log = api("/api/v1/namespaces/%s/pods/%s/log?container=c&tailLines=200" % (NS, pn), raw=True)
+            print(log, flush=True)
+        except Exception as e:
+            print("[log] 读取失败: %s" % e, flush=True)
+            rc = 1
+
+    try:
+        api("/apis/batch.volcano.sh/v1alpha1/namespaces/%s/jobs/%s?propagationPolicy=Background" % (NS, NAME), "DELETE")
+        api("/api/v1/namespaces/%s/services/%s-headless" % (NS, NAME), "DELETE")
+    except Exception as e:
+        print("[dispatcher] cleanup warn: %s" % e, flush=True)
+
+    print("[dispatcher] result phase=%s rc=%d" % (phase, rc), flush=True)
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()
