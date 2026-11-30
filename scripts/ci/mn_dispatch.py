@@ -26,6 +26,12 @@ TOKEN = open(os.path.join(SA, "token")).read().strip()
 CTX = ssl.create_default_context(cafile=os.path.join(SA, "ca.crt"))
 
 NS = os.environ.get("MN_NAMESPACE", "ci-multinode")
+# 下面三项与集群绑定，默认值是本集群（HYGON CI）的约定；换集群时在 workflow
+# 里用环境变量覆盖即可，不需要改代码。
+NODE_SELECTOR = json.loads(os.environ.get("MN_NODE_SELECTOR") or
+                           '{"ci.hygon.cn/hcu-model": "bw1100", "ci.hygon.cn/hcu-health": "ok"}')
+HCU_RESOURCE = os.environ.get("MN_HCU_RESOURCE", "hygon.com/hcu")
+RDMA_RESOURCE = os.environ.get("MN_RDMA_RESOURCE", "rdma/hca_shared_devices_a")
 NODES = int(os.environ.get("MN_NODES") or 2)
 CARDS = int(os.environ.get("MN_CARDS_PER_NODE") or 8)
 IMAGE = os.environ.get("MN_IMAGE", "")
@@ -75,10 +81,7 @@ def task(i):
                 "hostNetwork": True,
                 "dnsPolicy": "ClusterFirstWithHostNet",
                 "restartPolicy": "Never",
-                "nodeSelector": {
-                    "ci.hygon.cn/hcu-model": "bw1100",
-                    "ci.hygon.cn/hcu-health": "ok",
-                },
+                "nodeSelector": NODE_SELECTOR,
                 "tolerations": [{"operator": "Exists"}],
                 "affinity": {"podAntiAffinity": {
                     "requiredDuringSchedulingIgnoredDuringExecution": [{
@@ -108,11 +111,11 @@ def task(i):
                     "command": ["bash", "-lc", CMD],
                     "resources": {
                         "requests": {"cpu": "32", "memory": "64Gi",
-                                     "hygon.com/hcu": str(CARDS),
-                                     "rdma/hca_shared_devices_a": "1"},
+                                     HCU_RESOURCE: str(CARDS),
+                                     RDMA_RESOURCE: "1"},
                         "limits": {"cpu": "64", "memory": "192Gi",
-                                   "hygon.com/hcu": str(CARDS),
-                                   "rdma/hca_shared_devices_a": "1"},
+                                   HCU_RESOURCE: str(CARDS),
+                                   RDMA_RESOURCE: "1"},
                     },
                     "volumeMounts": [
                         {"name": "ci-public", "mountPath": "/ci_public"},

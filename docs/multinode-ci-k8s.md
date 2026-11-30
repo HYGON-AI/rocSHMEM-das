@@ -256,3 +256,22 @@ spec:
 | 跨机正确性 | 至少一个用例证明两个**不同节点**的 HCU 真实交换数据且结果正确（`-noverif` 的用例不算） |
 
 注意：`ipc` 套件是同机多 rank（日志里两个 rank 都在同一节点），不能作为跨机验收依据。
+
+## 9. 哪些东西在集群侧、哪些在他们的仓库里
+
+| 归属 | 内容 | 谁维护 |
+|---|---|---|
+| 集群侧（本集群已建好并实测） | dispatcher scale set、两套 RBAC、job-template ConfigMap、RWX 存储与 PVC、GPU 队列配额、节点标签 | 平台/我们 |
+| 仓库侧（本 PR） | workflow 触发与 staging、`mn_dispatch.py`、`run_multi_node_ci_k8s.sh` | CI 同事 |
+
+仓库代码里与集群绑定、但**已可用环境变量覆盖**的项：
+
+| 变量 | 默认值（本集群） | 说明 |
+|---|---|---|
+| `MN_NAMESPACE` | `ci-multinode` | worker 所在命名空间 |
+| `MN_QUEUE` | `ci-hcu` | worker 用的 Volcano 队列 |
+| `MN_NODE_SELECTOR` | `{"ci.hygon.cn/hcu-model":"bw1100","ci.hygon.cn/hcu-health":"ok"}` | worker 落点（JSON） |
+| `MN_HCU_RESOURCE` | `hygon.com/hcu` | HCU 设备资源名 |
+| `MN_RDMA_RESOURCE` | `rdma/hca_shared_devices_a` | RDMA 资源名 |
+
+也就是说：**在同一套集群里，他们的仓库只需要改 `runs-on` 和触发策略**；换集群才需要动上面这几个变量。
