@@ -13,6 +13,7 @@
 """
 import json
 import os
+import signal
 import ssl
 import sys
 import time
@@ -29,6 +30,8 @@ CARDS = int(os.environ.get("MN_CARDS_PER_NODE") or 8)
 IMAGE = os.environ.get("MN_IMAGE", "")
 CMD = os.environ.get("MN_CMD", "")
 TIMEOUT = int(os.environ.get("MN_TIMEOUT") or 3600)
+# 资源凑不齐时的快速失败时间：超过它就说明碎片化/节点不足，不必等到 TIMEOUT
+PENDING_TIMEOUT = int(os.environ.get("MN_PENDING_TIMEOUT") or 600)
 NAME = os.environ.get("MN_NAME", "mn-%d" % int(time.time()))
 MASTER = "%s-w0.%s-headless.%s.svc.cluster.local" % (NAME, NAME, NS)
 
@@ -54,6 +57,8 @@ def task(i):
         "template": {
             "metadata": {"labels": {"app": NAME}},
             "spec": {
+                # worker 不需要访问 K8s API；不挂令牌，减少被测试代码利用的面
+                "automountServiceAccountToken": False,
                 "hostname": "%s-w%d" % (NAME, i),
                 "subdomain": "%s-headless" % NAME,
                 "hostNetwork": True,
@@ -112,9 +117,36 @@ def task(i):
     }
 
 
+def cleanup():
+    """删除 Volcano Job 与 Service；可重复调用。取消/超时/异常都要走到这里。"""
+    try:
+        api("/apis/batch.volcano.sh/v1alpha1/namespaces/%s/jobs/%s?propagationPolicy=Background" % (NS, NAME), "DELETE")
+        print("[dispatcher] 已删除 Volcano Job %s" % NAME, flush=True)
+    except Exception as e:
+        print("[dispatcher] 删除 Job 失败: %s" % e, flush=True)
+    try:
+        api("/api/v1/namespaces/%s/services/%s-headless" % (NS, NAME), "DELETE")
+    except Exception as e:
+        print("[dispatcher] 删除 Service 失败: %s" % e, flush=True)
+
+
+def _on_signal(signum, _frame):
+    # GitHub 取消 job 时会给进程发 SIGTERM/T SIGINT：必须在这里回收，
+    # 否则 Volcano Job 会继续占着两台整机（16 张卡）。
+    print("[dispatcher] 收到信号 %d，开始回收资源" % signum, flush=True)
+    cleanup()
+    sys.exit(128 + signum)
+
+
 def main():
     if not IMAGE or not CMD:
         sys.exit("MN_IMAGE / MN_CMD 必须设置")
+    # 只支持"整机独占"的形态：每节点 8 卡、2 节点。
+    # 设备插件会把整机 8 张卡全暴露给 pod，申请少于 8 卡会越界使用别人的卡。
+    if NODES != 2 or CARDS != 8:
+        sys.exit("只支持 2 节点 × 8 卡（整机独占）；当前 nodes=%d cards/node=%d" % (NODES, CARDS))
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
     print("[dispatcher] job=%s nodes=%d cards/node=%d image=%s" % (NAME, NODES, CARDS, IMAGE), flush=True)
 
     api("/api/v1/namespaces/%s/services" % NS, "POST", {
@@ -136,15 +168,26 @@ def main():
     print("[dispatcher] submitted", flush=True)
 
     deadline = time.time() + TIMEOUT
+    started_at = time.time()
     phase = ""
+    ever_started = False
     while time.time() < deadline:
         st = api("/apis/batch.volcano.sh/v1alpha1/namespaces/%s/jobs/%s" % (NS, NAME))
         phase = (st.get("status") or {}).get("state", {}).get("phase", "")
         pods = api("/api/v1/namespaces/%s/pods?labelSelector=app=%s" % (NS, NAME))
         states = [(p["metadata"]["name"], p["status"].get("phase")) for p in pods.get("items", [])]
+        if any(ph in ("Running", "Succeeded", "Failed") for _, ph in states):
+            ever_started = True
         print("[dispatcher] phase=%s pods=%s" % (phase, states), flush=True)
         if phase in ("Completed", "Failed", "Aborted"):
             break
+        # 一台都没起来：说明凑不齐两台整机（碎片化/节点不足），快速失败，
+        # 不要挂在这里等到整体超时，也不要让任务无限 Pending。
+        if not ever_started and time.time() - started_at > PENDING_TIMEOUT:
+            print("[dispatcher] %d 秒内没有任何 worker 起来，判定资源不足（需要 %d 台各 %d 卡空闲的整机）"
+                  % (PENDING_TIMEOUT, NODES, CARDS), flush=True)
+            cleanup()
+            sys.exit(2)
         time.sleep(15)
 
     rc = 0 if phase == "Completed" else 1
@@ -159,11 +202,7 @@ def main():
             print("[log] 读取失败: %s" % e, flush=True)
             rc = 1
 
-    try:
-        api("/apis/batch.volcano.sh/v1alpha1/namespaces/%s/jobs/%s?propagationPolicy=Background" % (NS, NAME), "DELETE")
-        api("/api/v1/namespaces/%s/services/%s-headless" % (NS, NAME), "DELETE")
-    except Exception as e:
-        print("[dispatcher] cleanup warn: %s" % e, flush=True)
+    cleanup()
 
     print("[dispatcher] result phase=%s rc=%d" % (phase, rc), flush=True)
     sys.exit(rc)

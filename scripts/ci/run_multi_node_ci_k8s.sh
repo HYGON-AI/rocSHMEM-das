@@ -115,29 +115,28 @@ generate_topology() {
 }
 
 setup_ssh() {
-    mkdir -p /root/.ssh "$STAGE"
-    if [[ "$NODE_RANK" == "0" ]]; then
-        # 只有 rank0 生成一次密钥；用 mkdir 做原子锁，避免与对端竞争
-        if mkdir "$STAGE/ssh-lock" 2>/dev/null; then
-            rm -rf "$STAGE/ssh"
-            mkdir -p "$STAGE/ssh"
-            ssh-keygen -q -t ed25519 -N '' -f "$STAGE/ssh/id_ed25519"
-            chmod 0600 "$STAGE/ssh/id_ed25519"
-            rmdir "$STAGE/ssh-lock" 2>/dev/null || true
-        fi
-    fi
+    # 私钥只在 pod 本地生成，绝不写到共享存储；共享目录里只交换公钥。
+    install -d -m 0700 /root/.ssh /work/ssh
+    [[ -f /work/ssh/id_ed25519 ]] || ssh-keygen -q -t ed25519 -N '' -f /work/ssh/id_ed25519
+
     local i
-    # NFS 上文件可见 != 内容写完，必须能解析出指纹才算就绪
+    cp /work/ssh/id_ed25519.pub "$STAGE/.pub-${NODE_RANK}.tmp"
+    mv "$STAGE/.pub-${NODE_RANK}.tmp" "$STAGE/pub-${NODE_RANK}"
+
+    # 两台都就绪才算齐（NFS 上文件可见 != 写完，必须能解析指纹）
     for i in $(seq 1 120); do
-        [[ -s "$STAGE/ssh/id_ed25519.pub" ]] || { sleep 2; continue; }
-        ssh-keygen -lf "$STAGE/ssh/id_ed25519.pub" >/dev/null 2>&1 && break
+        if [[ -s "$STAGE/pub-0" && -s "$STAGE/pub-1" ]] &&            ssh-keygen -lf "$STAGE/pub-0" >/dev/null 2>&1 &&            ssh-keygen -lf "$STAGE/pub-1" >/dev/null 2>&1; then
+            break
+        fi
         sleep 2
     done
-    ssh-keygen -lf "$STAGE/ssh/id_ed25519.pub" >/dev/null 2>&1 || die "等不到共享目录里可用的 ssh 公钥"
+    ssh-keygen -lf "$STAGE/pub-0" >/dev/null 2>&1 && ssh-keygen -lf "$STAGE/pub-1" >/dev/null 2>&1         || die "等不到双方可用的 ssh 公钥"
 
-    install -m 0600 "$STAGE/ssh/id_ed25519" /root/.ssh/id_ed25519
-    install -m 0644 "$STAGE/ssh/id_ed25519.pub" /root/.ssh/id_ed25519.pub
-    install -m 0600 "$STAGE/ssh/id_ed25519.pub" /root/.ssh/authorized_keys
+    install -m 0600 /work/ssh/id_ed25519 /root/.ssh/id_ed25519
+    cat "$STAGE/pub-0" "$STAGE/pub-1" > /root/.ssh/authorized_keys
+    chmod 0600 /root/.ssh/authorized_keys
+    rm -f "$STAGE/pub-0" "$STAGE/pub-1"
+
     cat > /root/.ssh/config <<EOF
 Host ${H0} ${H1}
     User root
@@ -151,17 +150,17 @@ Host ${H0} ${H1}
 EOF
     chmod 0600 /root/.ssh/config
     command -v sshd >/dev/null
-    # sshd 会经 PAM 的 pam_limits 把会话 memlock 重置成默认 64KB，
-    # 那样经 ssh 拉起的对端 rank 又锁不住内存池了。
+    # sshd 经 PAM 的 pam_limits 会把会话 memlock 重置回 64KB，会让经 ssh
+    # 拉起的对端 rank 锁不住内存池，所以起 sshd 前先把这个模块注释掉。
     for pam in /etc/pam.d/sshd /etc/pam.d/sshd.d/*; do
         [[ -f "$pam" ]] || continue
-        sed -i -E 's|^([[:space:]]*session[[:space:]]+.*pam_limits\.so)|#|' "$pam" 2>/dev/null || true
+        sed -i -E 's|^([[:space:]]*session[[:space:]]+.*pam_limits[.]so)|#|' "$pam" 2>/dev/null || true
     done
     ssh-keygen -A >/dev/null 2>&1
     install -d -m 0755 /run/sshd
     pkill -f "sshd -p ${SSH_PORT}" >/dev/null 2>&1 || true
     /usr/sbin/sshd -p "$SSH_PORT"
-    log "sshd 已在 :${SSH_PORT} 启动"
+    log "sshd 已在 :${SSH_PORT} 启动（私钥仅在本 pod 内）"
 }
 
 setup_addressing() {
@@ -223,6 +222,12 @@ test_suite() {
     log "把主节点二进制同步到 ${H1}"
     scp -q "$binary" "${H1}:${binary}.new"
     ssh "${H1}" "install -m 0755 '${binary}.new' '${binary}' && rm -f '${binary}.new'"
+    # 两节点必须跑同一份二进制，否则跨机结果不可信
+    local mine theirs
+    mine="$(sha256sum "$binary" | awk '{print $1}')"
+    theirs="$(ssh "$H1" "sha256sum '$binary'" | awk '{print $1}')"
+    [[ "$mine" == "$theirs" ]] || die "对端二进制 sha256 不一致（$mine vs $theirs）"
+    log "两节点二进制一致（sha256=${mine:0:16}…）"
 
     # 关键校验：ssh 必须落到对端 pod，而不是连回自己（双机退化成单机的假通过）
     local peer_id
