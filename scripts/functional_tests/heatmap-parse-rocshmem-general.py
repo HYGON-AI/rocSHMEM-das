@@ -197,6 +197,9 @@ for dir, file_names in files_in_dir.items():
             continue
 
         op      = match.group(1)
+        # Preserve the RCCL-enabled run label in the exported operation group.
+        if re.search(r'_userccl(?:\.retry)?\.log$', file):
+            op += "_userccl"
         ngpu    = int(match.group(2))
         nwgs    = int(match.group(3))
         nthreads= int(match.group(4))
