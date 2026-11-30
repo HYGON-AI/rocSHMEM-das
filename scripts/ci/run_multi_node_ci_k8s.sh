@@ -229,6 +229,13 @@ test_suite() {
     [[ "$mine" == "$theirs" ]] || die "对端二进制 sha256 不一致（$mine vs $theirs）"
     log "两节点二进制一致（sha256=${mine:0:16}…）"
 
+    # 库文件也要一致：两节点各自构建，版本漂移会让跨机结果不可信
+    local libsum theirs_libsum
+    libsum="$(find /opt/rocshmem -name '*.so*' -type f 2>/dev/null | sort | xargs -r sha256sum | sha256sum | awk '{print $1}')"
+    theirs_libsum="$(ssh "$H1" "find /opt/rocshmem -name '*.so*' -type f 2>/dev/null | sort | xargs -r sha256sum | sha256sum | awk '{print \$1}'")"
+    [[ -n "$libsum" && "$libsum" == "${theirs_libsum:-}" ]] ||         die "两节点 /opt/rocshmem 库文件不一致（${libsum:0:16} vs ${theirs_libsum:0:16}）"
+    log "两节点库文件一致（sha256=${libsum:0:16}…）"
+
     # 关键校验：ssh 必须落到对端 pod，而不是连回自己（双机退化成单机的假通过）
     local peer_id
     peer_id="$(ssh "$H1" "cat /tmp/rank-id-1" 2>/dev/null || true)"

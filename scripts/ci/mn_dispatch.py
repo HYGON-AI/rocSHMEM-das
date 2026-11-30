@@ -17,6 +17,7 @@ import signal
 import ssl
 import sys
 import time
+import urllib.error
 import urllib.request
 
 API = os.environ.get("KUBE_API", "https://kubernetes.default.svc")
@@ -43,6 +44,16 @@ def api(path, method="GET", body=None, raw=False):
         headers={"Authorization": "Bearer " + TOKEN,
                  "Accept": "application/json",
                  "Content-Type": "application/json"})
+    try:
+        return _do(req, raw)
+    except urllib.error.HTTPError as e:
+        # 把 apiserver 的错误体打出来，否则只看到 422/403 无法定位
+        body = e.read().decode("utf-8", "replace")[:600]
+        print("[dispatcher] API %s %s -> %s: %s" % (method, path, e.code, body), flush=True)
+        raise
+
+
+def _do(req, raw):
     with urllib.request.urlopen(req, timeout=60, context=CTX) as r:
         payload = r.read()
         if raw:
@@ -178,6 +189,14 @@ def main():
         states = [(p["metadata"]["name"], p["status"].get("phase")) for p in pods.get("items", [])]
         if any(ph in ("Running", "Succeeded", "Failed") for _, ph in states):
             ever_started = True
+        elif states and not ever_started and int(time.time() - started_at) % 60 < 15:
+            # 还没起来时，把调度器的拒绝原因带出来（是碎片化、还是节点不匹配）
+            for p in pods.get("items", []):
+                for cond in (p.get("status") or {}).get("conditions") or []:
+                    if cond.get("type") == "PodScheduled" and cond.get("status") == "False":
+                        print("[dispatcher] %s 未调度: %s %s"
+                              % (p["metadata"]["name"], cond.get("reason"), (cond.get("message") or "")[:200]),
+                              flush=True)
         print("[dispatcher] phase=%s pods=%s" % (phase, states), flush=True)
         if phase in ("Completed", "Failed", "Aborted"):
             break
