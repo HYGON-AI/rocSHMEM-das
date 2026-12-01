@@ -117,6 +117,9 @@ __device__ void QueuePair::bnxt_ring_doorbell(uint32_t slot_idx) {
   uint64_t key_lo;
   uint64_t key_hi;
 
+  if (gpuHdpReg != nullptr) {
+    __hip_atomic_store(reinterpret_cast<uint32_t*>(gpuHdpReg), (uint32_t)0x1, __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
+  }
   epoch = (bnxt_sq.flags & BNXT_RE_FLAG_EPOCH_TAIL_MASK) << BNXT_RE_DB_EPOCH_TAIL_SHIFT;
 
   key_lo = (slot_idx | epoch);
