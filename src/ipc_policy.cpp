@@ -40,9 +40,9 @@ namespace {
 
 int getMnvlPesPerSupernode() {
   const int num_pes = envvar::ipc_mnvl_npes;
-  if (num_pes != 4 && num_pes != 16 && num_pes != 32) {
+  if (num_pes != 4 && num_pes != 16 && num_pes != 32 && num_pes != 40) {
     fprintf(stderr,
-            "ROCSHMEM_IPC_MNVL_NPES must be one of 4, 16, or 32 (got %d)\n",
+            "ROCSHMEM_IPC_MNVL_NPES must be one of 4, 16, 32, or 40 (got %d)\n",
             num_pes);
     abort();
   }
