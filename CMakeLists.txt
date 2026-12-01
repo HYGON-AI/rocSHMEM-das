@@ -111,6 +111,8 @@ rocm_setup_version(VERSION ${VERSION_STRING})
 include(cmake/rocm_local_targets.cmake)
 
 set(DEFAULT_GPUS
+    gfx926;
+    gfx928;
     gfx936;
     gfx938)
 
