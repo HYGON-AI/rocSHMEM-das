@@ -150,6 +150,12 @@ def task(i):
         for resources in container["resources"].values():
             del resources[HCU_RESOURCE]
             del resources[RDMA_RESOURCE]
+    # The ARC pool mounts deployment-specific worker placement alongside its dispatcher.
+    policy_path = "/script/16card-node-affinity.json"
+    if not BUILD and NODES == 2 and CARDS == 8 and os.path.isfile(policy_path):
+        with open(policy_path, encoding="utf-8") as policy_file:
+            affinity = json.load(policy_file)[task_spec["name"]]
+        task_spec["template"]["spec"]["affinity"]["nodeAffinity"] = affinity
     return task_spec
 
 
