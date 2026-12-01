@@ -17,6 +17,7 @@ import signal
 import ssl
 import sys
 import time
+import uuid
 import urllib.error
 import urllib.request
 
@@ -39,7 +40,7 @@ CMD = os.environ.get("MN_CMD", "")
 TIMEOUT = int(os.environ.get("MN_TIMEOUT") or 3600)
 # 资源凑不齐时的快速失败时间：超过它就说明碎片化/节点不足，不必等到 TIMEOUT
 PENDING_TIMEOUT = int(os.environ.get("MN_PENDING_TIMEOUT") or 600)
-NAME = os.environ.get("MN_NAME", "mn-%d" % int(time.time()))
+NAME = os.environ.get("MN_NAME", "mn-%s" % uuid.uuid4().hex[:16])
 MASTER = "%s-w0.%s-headless.%s.svc.cluster.local" % (NAME, NAME, NS)
 
 
@@ -65,6 +66,13 @@ def _do(req, raw):
         if raw:
             return payload.decode("utf-8", "replace")
         return json.loads(payload or b"{}")
+
+
+# The ARC 16-card pool mounts its placement and workload lifecycle policy here.
+if os.environ.get("MN_ARC_MANAGED") == "1":
+    sys.path.insert(0, "/script")
+    from arc_dispatch_policy import managed_api
+    api = managed_api(api)
 
 
 def task(i):
