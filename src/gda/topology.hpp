@@ -72,7 +72,6 @@ namespace rocshmem
   using std::vector;
 
   #define MAX_KFD_NODES 256
-  #define PATH_MAX 256
   #define REG_SOCKET_ID 0x5A08C
 
   struct mkfd_ioctl_regs_op_args {
