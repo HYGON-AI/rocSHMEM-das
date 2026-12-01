@@ -800,7 +800,10 @@ namespace rocshmem
   static int GetOamToGpuMap(std::map<int, std::vector<int>>& OamToGpus, int oamGroupMember) {
     OamToGpus.clear();
     int gpuCount = 0;
-    hipGetDeviceCount(&gpuCount);
+    if (hipGetDeviceCount(&gpuCount) != hipSuccess || gpuCount <= 0) {
+      fprintf(stderr, "DetectTopo: hipGetDeviceCount failed or returned no devices.\n");
+      return -1;
+    }
     int fd = open("/dev/mkfd", O_RDWR | O_CLOEXEC);
     if (fd < 0) return -1;
     uint32_t kfdIds[MAX_KFD_NODES] = {};
@@ -825,168 +828,223 @@ namespace rocshmem
     }
     close(fd);
 
-    for (const auto& oamToGpus : OamToGpus) {
-      std::string gpuList;
-      for (size_t i = 0; i < oamToGpus.second.size(); ++i) {
-        if (i > 0) gpuList += " ";
-        gpuList += std::to_string(oamToGpus.second[i]);
+    if (std::getenv("ROCSHMEM_PRINT_TOPO")) {
+      for (const auto& oamToGpus : OamToGpus) {
+        std::string gpuList;
+        for (size_t i = 0; i < oamToGpus.second.size(); ++i) {
+          if (i > 0) gpuList += " ";
+          gpuList += std::to_string(oamToGpus.second[i]);
+        }
+        printf("DetectTopo OAM %d GPUs: %s\n", oamToGpus.first, gpuList.c_str()); // print OAM group.
       }
-      // printf("DetectTopo OAM %d GPUs: %s", oamToGpus.first, gpuList.c_str()); // print OAM group.
     }
     return 0;
+  }
+
+  // Mode 1: resolve NIC for every GPU from the ROCSHMEM_TOPO_FILE_FORCE topo file.
+  // Returns false if the env var is not set.
+  static bool GetClosestNicToGpuFromForcedTopo(std::vector<int>& closestNicId,
+                                               std::vector<std::string>& closestNicName,
+                                               int gpuIndex,
+                                               bool printTopo) {
+    const char* userTopo = std::getenv("ROCSHMEM_TOPO_FILE_FORCE");
+    if (!userTopo) return false;
+
+    GPU2NIC map;
+    readBusToNic(userTopo, map);
+
+    for (int i = 0; i < static_cast<int>(closestNicId.size()); i++) {
+      char busId[64] = {0};
+      hipDeviceGetPCIBusId(busId, sizeof(busId), i);
+      std::string busStr(busId);
+      auto it = map.find(busStr);
+      if (it == map.end()) {
+        if (i == gpuIndex) {
+          fprintf(stderr, "rocshmem: GPU %s not found NIC in force topo file %s\n",
+                  busStr.c_str(), userTopo);
+          abort();
+        }
+        if (printTopo) printf("GPU: %s not found NIC in force topo file\n", busStr.c_str());
+        continue;
+      }
+      closestNicId[i] = it->second.index;
+      closestNicName[i] = it->second.nicName;
+    }
+    return true;
+  }
+
+  // Mode 2: OAM auto-topo. Fill closestNicId[] for all GPUs via PCIe-tree + OAM pairing
+  // (-1 if none). Marks OAM-claimed NICs in assignedCount for Mode 3 load-balancing.
+  static void GetClosestNicToGpuFromOam(std::vector<int>& closestNicId,
+                                        const std::vector<std::string>& ibvAddressList,
+                                        std::vector<int>& assignedCount) {
+    const int numGpus = static_cast<int>(closestNicId.size());
+    std::vector<int> OamclosestNicId(numGpus * 2, -1);
+
+    // Per-GPU PCIe-tree lookup to fill OamclosestNicId[]
+    for (int i = 0; i < numGpus; i++) {
+      char hipPciBusId[64];
+      hipError_t err = hipDeviceGetPCIBusId(hipPciBusId, sizeof(hipPciBusId), i);
+      if (err != hipSuccess) {
+#ifdef VERBS_DEBUG
+        printf("Failed to get PCI Bus ID for HIP device %d: %s\n", i, hipGetErrorString(err));
+#endif
+        continue;
+      }
+      auto idxs = GetNearestDevicesInTree(hipPciBusId, ibvAddressList, 1);
+      if (idxs.empty()) continue;
+      OamclosestNicId[i] = *idxs.rbegin();
+      if (idxs.size() > 1) {
+        OamclosestNicId[i + numGpus] = *std::next(idxs.rbegin());
+      }
+    }
+
+    // Pair up GPUs per OAM: lend primary NIC to the side missing one; lender
+    // switches to its spare if any.
+    std::map<int, std::vector<int>> oamToGpus;
+    if (GetOamToGpuMap(oamToGpus, 2) == 0) {
+      auto transferNic = [&](int from, int to) {
+        OamclosestNicId[to] = OamclosestNicId[from];
+        if (OamclosestNicId[from + numGpus] != -1) {
+          OamclosestNicId[from] = OamclosestNicId[from + numGpus];
+        }
+      };
+
+      for (auto& [oamId, gpus] : oamToGpus) {
+        (void)oamId;
+        for (size_t i = 0; i + 1 < gpus.size(); i += 2) {
+          int gpu0 = gpus[i];
+          int gpu1 = gpus[i + 1];
+          if (OamclosestNicId[gpu0] == -1 && OamclosestNicId[gpu1] != -1) {
+            transferNic(gpu1, gpu0);
+          } else if (OamclosestNicId[gpu1] == -1 && OamclosestNicId[gpu0] != -1) {
+            transferNic(gpu0, gpu1);
+          }
+
+          // Mark OAM-claimed NICs so Mode 3 load-balancing avoids reusing them.
+          if (OamclosestNicId[gpu1] != -1) assignedCount[OamclosestNicId[gpu1]]++;
+          if (OamclosestNicId[gpu0] != -1 && OamclosestNicId[gpu0] != OamclosestNicId[gpu1]) {
+            assignedCount[OamclosestNicId[gpu0]]++;
+          }
+        }
+      }
+    }
+
+    for (int i = 0; i < numGpus; i++) {
+      closestNicId[i] = OamclosestNicId[i];
+    }
   }
 
   int GetClosestNicToGpu(int gpuIndex, const char** dev_name)
   {
     static bool isInitialized = false;
     static std::vector<int> closestNicId;
-    static std::vector<int> OamclosestNicId;
+    static std::vector<std::string> closestNicName;
     static auto const& ibvDeviceList = GetIbvDeviceList();
-    const char* pritTopo = std::getenv("ROCSHMEM_PRINT_TOPO");
-    const char* env = std::getenv("ROCSHMEM_DISABLE_AUTOTOPO");
-    bool disable_autoTopo = false;
-    if (env != nullptr) {
-        std::string val(env);
-        disable_autoTopo = !val.empty() && val != "0";
-    }
+    const bool printTopo = std::getenv("ROCSHMEM_PRINT_TOPO") != nullptr;
 
     int numGpus = GetNumDevices(rocshmem::EXE_GPU);
     if (gpuIndex < 0 || gpuIndex >= numGpus) return -1;
 
     // Build closest NICs per GPU on first use
     if (!isInitialized) {
-      closestNicId.resize(numGpus, -1);
-      OamclosestNicId.resize(numGpus*2, -1);
+      closestNicId.assign(numGpus, -1);
+      closestNicName.assign(numGpus, "");
 
-      // Build up list of NIC bus addresses
-      std::vector<std::string> ibvAddressList;
-      for (auto const& ibvDevice : ibvDeviceList)
-        ibvAddressList.push_back(ibvDevice.hasActivePort ? ibvDevice.busId : "");
+      const char* env = std::getenv("ROCSHMEM_DISABLE_AUTOTOPO");
+      bool disable_autoTopo = false;
+      if (env != nullptr) {
+        std::string val(env);
+        disable_autoTopo = !val.empty() && val != "0";
+      }
 
-      // Track how many times a device has been assigned as "closest"
-      // This allows distributed work across devices using multiple ports (sharing the same busID)
-      // NOTE: This isn't necessarily optimal, but likely to work in most cases involving multi-port
-      // Counter example:
-      //
-      //  G0 prefers (N0,N1), picks N0
-      //  G1 prefers (N1,N2), picks N1
-      //  G2 prefers N0,      picks N0
-      //
-      //  instead of G0->N1, G1->N2, G2->N0
+      // Mode 1: user force topo (fills all GPUs, takes precedence over auto-detection)
+      if (!GetClosestNicToGpuFromForcedTopo(closestNicId, closestNicName, gpuIndex, printTopo)) {
+        // Build up list of NIC bus addresses
+        std::vector<std::string> ibvAddressList;
+        for (auto const& ibvDevice : ibvDeviceList)
+          ibvAddressList.push_back(ibvDevice.hasActivePort ? ibvDevice.busId : "");
 
-      std::vector<int> assignedCount(ibvDeviceList.size(), 0);
+        // Track how many times a device has been assigned as "closest"
+        // This allows distributed work across devices using multiple ports (sharing the same busID)
+        // NOTE: This isn't necessarily optimal, but likely to work in most cases involving multi-port
+        // Counter example:
+        //
+        //  G0 prefers (N0,N1), picks N0
+        //  G1 prefers (N1,N2), picks N1
+        //  G2 prefers N0,      picks N0
+        //
+        //  instead of G0->N1, G1->N2, G2->N0
 
-      // Loop over each GPU to find the closest NIC(s) based on PCIe address
-      for (int i = 0; i < numGpus; i++) {
-        // Collect PCIe address for the GPU
-        char hipPciBusId[64];
-        hipError_t err = hipDeviceGetPCIBusId(hipPciBusId, sizeof(hipPciBusId), i);
-        if (err != hipSuccess) {
-#ifdef VERBS_DEBUG
-          printf("Failed to get PCI Bus ID for HIP device %d: %s\n", i, hipGetErrorString(err));
-#endif
-          closestNicId[i] = -1;
-          OamclosestNicId[i] = -1;
-          OamclosestNicId[i+numGpus] = -1;
-          continue;
-        }
+        std::vector<int> assignedCount(ibvDeviceList.size(), 0);
 
+        // Mode 2: OAM auto-topo
         if (!disable_autoTopo) {
-          int oamclosestIdx = -1;
-          std::set<int> oamclosestNicIdxs = GetNearestDevicesInTree(hipPciBusId, ibvAddressList, 1);
-          OamclosestNicId[i] = *oamclosestNicIdxs.rbegin();
-          if (*std::next(oamclosestNicIdxs.rbegin()) != *oamclosestNicIdxs.rbegin())
-            OamclosestNicId[i+numGpus] = *std::next(oamclosestNicIdxs.rbegin());
-        } else {
-        // Find closest NICs
-        std::set<int> closestNicIdxs = GetNearestDevicesInTree(hipPciBusId, ibvAddressList);
-
-        // Pick the least-used NIC to assign as closest
-        int closestIdx = -1;
-        for (auto idx : closestNicIdxs) {
-          if (closestIdx == -1 || assignedCount[idx] < assignedCount[closestIdx])
-            closestIdx = idx;
+          GetClosestNicToGpuFromOam(closestNicId, ibvAddressList, assignedCount);
         }
 
-        // The following will only use distance between bus IDs
-        // to determine the closest NIC to GPU if the PCIe tree approach fails
-        if (closestIdx < 0) {
+        // Mode 3: Legacy PCIe-distance, only fills GPUs not resolved by Mode 2
+        // Loop over each GPU to find the closest NIC(s) based on PCIe address
+        for (int i = 0; i < numGpus; i++) {
+          if (closestNicId[i] != -1) continue;
+
+          // Collect PCIe address for the GPU
+          char hipPciBusId[64];
+          hipError_t err = hipDeviceGetPCIBusId(hipPciBusId, sizeof(hipPciBusId), i);
+          if (err != hipSuccess) {
 #ifdef VERBS_DEBUG
-          printf("[WARN] Falling back to PCIe bus ID distance to determine proximity\n");
+            printf("Failed to get PCI Bus ID for HIP device %d: %s\n", i, hipGetErrorString(err));
+#endif
+            continue;
+          }
+
+          // Find closest NICs
+          std::set<int> closestNicIdxs = GetNearestDevicesInTree(hipPciBusId, ibvAddressList);
+
+          // Pick the least-used NIC to assign as closest
+          int closestIdx = -1;
+          for (auto idx : closestNicIdxs) {
+            if (closestIdx == -1 || assignedCount[idx] < assignedCount[closestIdx])
+              closestIdx = idx;
+          }
+
+          // The following will only use distance between bus IDs
+          // to determine the closest NIC to GPU if the PCIe tree approach fails
+          if (closestIdx < 0) {
+#ifdef VERBS_DEBUG
+            printf("[WARN] Falling back to PCIe bus ID distance to determine proximity\n");
 #endif
 
-          int minDistance = std::numeric_limits<int>::max();
-          for (int j = 0; j < ibvDeviceList.size(); j++) {
-            if (ibvDeviceList[j].busId != "") {
-              int distance = GetBusIdDistance(hipPciBusId, ibvDeviceList[j].busId);
-              if (distance < minDistance && distance >= 0) {
-                minDistance = distance;
-                closestIdx = j;
+            int minDistance = std::numeric_limits<int>::max();
+            for (int j = 0; j < ibvDeviceList.size(); j++) {
+              if (ibvDeviceList[j].busId != "") {
+                int distance = GetBusIdDistance(hipPciBusId, ibvDeviceList[j].busId);
+                if (distance < minDistance && distance >= 0) {
+                  minDistance = distance;
+                  closestIdx = j;
+                }
               }
             }
           }
+          closestNicId[i] = closestIdx;
+          if (closestIdx != -1) assignedCount[closestIdx]++;
         }
-        closestNicId[i] = closestIdx;
-        if (closestIdx != -1) assignedCount[closestIdx]++;
-      } }
+
+        for (int i = 0; i < numGpus; i++) {
+          if (closestNicId[i] != -1) closestNicName[i] = ibvDeviceList[closestNicId[i]].name;
+        }
+      }
       isInitialized = true;
     }
-    std::map<int, std::vector<int>> OamToGpus;
-    if (!disable_autoTopo && GetOamToGpuMap(OamToGpus, 2) == 0) {
-      for (int oam = 0; oam < OamToGpus.size(); oam++) {
-        while (!OamToGpus[oam].empty()) {
-          int gpu1 = OamToGpus[oam].back();
-          OamToGpus[oam].pop_back();
-          int gpu0 = OamToGpus[oam].back();
-          OamToGpus[oam].pop_back();
-          if (OamclosestNicId[gpu0] == -1 && OamclosestNicId[gpu1] != -1) {
-            if (OamclosestNicId[gpu1+numGpus] != -1) {
-              OamclosestNicId[gpu0] = OamclosestNicId[gpu1];
-              OamclosestNicId[gpu1] = OamclosestNicId[gpu1+numGpus];
-            } else OamclosestNicId[gpu0] = OamclosestNicId[gpu1];
-          } else if (OamclosestNicId[gpu1] == -1 && OamclosestNicId[gpu0] != -1) {
-            if (OamclosestNicId[gpu0+numGpus] != -1) {
-              OamclosestNicId[gpu1] = OamclosestNicId[gpu0];
-              OamclosestNicId[gpu0] = OamclosestNicId[gpu0+numGpus];
-            } else OamclosestNicId[gpu1] = OamclosestNicId[gpu0];
-          }
-        }
-      }
-      if (pritTopo) printf("HCU Device id: %d closest NIC id: %d name: %s\n", gpuIndex, OamclosestNicId[gpuIndex], ibvDeviceList[OamclosestNicId[gpuIndex]].name.c_str());
-      if (dev_name != nullptr) {
-        *dev_name = strdup(ibvDeviceList[OamclosestNicId[gpuIndex]].name.c_str());
-      }
-      return OamclosestNicId[gpuIndex];
-    }
-    const char* userTopo = std::getenv("ROCSHMEM_TOPO_FILE_FORCE");
-    if (userTopo){
-      std::string nicName;
-      GPU2NIC map;
-      std::string busStr;
-      char busId[64] = {0};
-      hipDeviceGetPCIBusId(busId, sizeof(busId), gpuIndex);
-      busStr = std::string(busId);
-      readBusToNic(userTopo, map);
-      auto it = map.find(busStr);
-      if (it != map.end()) {
-        nicName = it->second.nicName;
-        closestNicId[gpuIndex] = it->second.index;
-      } else {
-        printf("GPU: %s not found NIC\n", busStr.c_str());
-      }
-      if (pritTopo) printf("GPU Device id: %d closest NIC id : %d name: %s\n", gpuIndex, closestNicId[gpuIndex], nicName.c_str());
-      if (dev_name != nullptr) {
-        *dev_name = strdup(nicName.c_str());
-      }
-      return closestNicId[gpuIndex];
-    }
-    if (pritTopo) printf("HCU Device id : %d closest NIC id : %d name : %s\n", gpuIndex, closestNicId[gpuIndex], ibvDeviceList[closestNicId[gpuIndex]].name.c_str());
 
-    if (dev_name != nullptr) {
-      *dev_name = strdup(ibvDeviceList[closestNicId[gpuIndex]].name.c_str());
+    int closestIdx = closestNicId[gpuIndex];
+    if (printTopo) printf("HCU Device id: %d closest NIC id: %d name: %s\n", gpuIndex, closestIdx,
+                          (-1 != closestIdx) ? closestNicName[gpuIndex].c_str() : "none-found");
+    if (dev_name != nullptr && closestIdx != -1) {
+      *dev_name = strdup(closestNicName[gpuIndex].c_str());
     }
 
-    return closestNicId[gpuIndex];
+    return closestIdx;
   }
 
   static int RemappedCpuIndex(int origIdx)
