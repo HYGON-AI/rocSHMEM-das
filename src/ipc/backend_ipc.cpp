@@ -31,6 +31,7 @@
 #include "backend_ipc.hpp"
 #include "envvar.hpp"
 #include "ipc_team.hpp"
+#include "memory/p2p_internode.hpp"
 #include "mpi_instance.hpp"
 
 namespace rocshmem {
@@ -330,17 +331,19 @@ void IPCBackend::dump_backend_stats() {
 
 void IPCBackend::initIPC() {
   const auto &heap_bases{heap.get_heap_bases()};
+  auto heap_size{heap.get_size()};
 
   ipcImpl.ipcHostInit(my_pe, heap_bases,
-                      backend_comm);
+                      backend_comm, heap_size);
 }
 
 void IPCBackend::initIPC(TcpBootstrap *bootstr) {
   const auto &heap_bases{heap.get_heap_bases()};
+  auto heap_size{heap.get_size()};
   const auto &heap_bases_hdp{heap.get_heap_bases_hdp()};
 
   ipcImpl.ipcHostInit(my_pe, heap_bases, heap_bases_hdp,
-                      bootstr);
+                      bootstr, heap_size);
 }
 
 void IPCBackend::global_exit(int status) {
@@ -391,63 +394,103 @@ void IPCBackend::setup_wrk_sync_buffers() {
    * Allocate a buffer of size wrk_sync_pool_size_, using fine-grained
    * memory allocator
   */
+
+  constexpr size_t SIZE_2M = 2 * 1024 * 1024;
+  if (envvar::ipc_mnvl == 1)  // must align to 2MB
+  {
+   wrk_sync_pool_size_ = (wrk_sync_pool_size_ + SIZE_2M -1) & ~(SIZE_2M -1);
+  }
+
   fine_grained_allocator_.allocate((void**)&wrk_sync_pool_,
                                    wrk_sync_pool_size_);
   assert(wrk_sync_pool_);
   wrk_sync_pool_top_ = wrk_sync_pool_;
 
-  /*
-   * Allocate a c-array to hold the IPC handles
-   */
-  hipIpcMemHandle_t *ipc_handle = reinterpret_cast<hipIpcMemHandle_t*>(
-            malloc(num_pes * sizeof(hipIpcMemHandle_t)));
-
-  /*
-   * Call into the hip runtime to get an IPC handle for the allocated
-   * wrk_sync_pool_ buffer and store that IPC handle
-   */
-  CHECK_HIP(hipIpcGetMemHandle(&ipc_handle[my_pe], wrk_sync_pool_));
-
-  /*
-   * all-to-all exchange with each PE to share the IPC handles.
-   */
-  if (backend_comm != MPI_COMM_NULL) {
-    mpilib_ftable_.Allgather(MPI_IN_PLACE, sizeof(hipIpcMemHandle_t), MPI_CHAR,
-                             ipc_handle, sizeof(hipIpcMemHandle_t), MPI_CHAR, backend_comm);
-  } else {
-    assert (backend_bootstr != nullptr);
-    backend_bootstr->allGather(ipc_handle, sizeof(hipIpcMemHandle_t));
-  }
 
   /*
    * Allocate device-side fine grained memory to hold IPC addresses of
    * work/sync buffers
    */
-  fine_grained_allocator_.allocate(
-    reinterpret_cast<void**>(&wrk_sync_pool_bases_),
-    num_pes * sizeof(char*));
-  assert(wrk_sync_pool_bases_);
 
-  /*
-   * For all local processing elements, initialize the device-side array
-   * with the IPC work/sync buffer addresses.
-   */
-  for (int i = 0; i < num_pes; i++) {
-    if (i != my_pe) {
-      CHECK_HIP(hipIpcOpenMemHandle(
-          reinterpret_cast<void**>(&wrk_sync_pool_bases_[i]),
-          ipc_handle[i],
-          hipIpcMemLazyEnablePeerAccess));
+   size_t wrk_sync_pool_base_size  = num_pes * sizeof(char*);
+
+   if(envvar::ipc_mnvl == 1)
+   {
+    wrk_sync_pool_base_size = (wrk_sync_pool_base_size + SIZE_2M -1) & ~(SIZE_2M -1);
+   }
+    fine_grained_allocator_.allocate(
+      reinterpret_cast<void**>(&wrk_sync_pool_bases_),
+      wrk_sync_pool_base_size);
+
+   assert(wrk_sync_pool_bases_);
+
+  if (envvar::ipc_mnvl == 1) {
+    MemHandle *ipc_handle = new MemHandle[num_pes];
+
+    CHECK_HIP(p2pExportInterNodeBuffer(wrk_sync_pool_, wrk_sync_pool_size_,
+                                       &ipc_handle[my_pe].inner.hsa_mem_fabric_handle));
+    ipc_handle[my_pe].size = wrk_sync_pool_size_;
+
+    if (backend_comm != MPI_COMM_NULL) {
+      mpilib_ftable_.Allgather(MPI_IN_PLACE, sizeof(MemHandle), MPI_CHAR,
+                               ipc_handle, sizeof(MemHandle), MPI_CHAR, backend_comm);
     } else {
-      wrk_sync_pool_bases_[i] = wrk_sync_pool_;
+      assert (backend_bootstr != nullptr);
+      backend_bootstr->allGather(ipc_handle, sizeof(MemHandle));
     }
+
+    for (int i = 0; i < num_pes; i++) {
+      if (i != my_pe) {
+        CHECK_HIP(p2pImportInterNodeBuffer(&ipc_handle[i].inner.hsa_mem_fabric_handle,
+                                            hip_dev_id,
+                                            reinterpret_cast<void**>(&wrk_sync_pool_bases_[i])));
+      } else {
+        wrk_sync_pool_bases_[i] = wrk_sync_pool_;
+      }
+    }
+
+    delete[] ipc_handle;
+  } else {
+    hipIpcMemHandle_t *ipc_handle = reinterpret_cast<hipIpcMemHandle_t*>(
+              malloc(num_pes * sizeof(hipIpcMemHandle_t)));
+
+    CHECK_HIP(hipIpcGetMemHandle(&ipc_handle[my_pe], wrk_sync_pool_));
+
+    if (backend_comm != MPI_COMM_NULL) {
+      mpilib_ftable_.Allgather(MPI_IN_PLACE, sizeof(hipIpcMemHandle_t), MPI_CHAR,
+                               ipc_handle, sizeof(hipIpcMemHandle_t), MPI_CHAR, backend_comm);
+    } else {
+      assert (backend_bootstr != nullptr);
+      backend_bootstr->allGather(ipc_handle, sizeof(hipIpcMemHandle_t));
+    }
+
+    for (int i = 0; i < num_pes; i++) {
+      if (i != my_pe) {
+        CHECK_HIP(hipIpcOpenMemHandle(
+            reinterpret_cast<void**>(&wrk_sync_pool_bases_[i]),
+            ipc_handle[i],
+            hipIpcMemLazyEnablePeerAccess));
+      } else {
+        wrk_sync_pool_bases_[i] = wrk_sync_pool_;
+      }
+    }
+
+    free(ipc_handle);
   }
 }
 
 void IPCBackend::cleanup_wrk_sync_buffer() {
-  for (int i = 0; i < num_pes; i++) {
-    if (i != my_pe) {
-      CHECK_HIP(hipIpcCloseMemHandle(wrk_sync_pool_bases_[i]));
+  if (envvar::ipc_mnvl == 1) {
+    for (int i = 0; i < num_pes; i++) {
+      if (i != my_pe) {
+        CHECK_HIP(p2pFreeInterNodeBuffer(wrk_sync_pool_bases_[i]));
+      }
+    }
+  } else {
+    for (int i = 0; i < num_pes; i++) {
+      if (i != my_pe) {
+        CHECK_HIP(hipIpcCloseMemHandle(wrk_sync_pool_bases_[i]));
+      }
     }
   }
   fine_grained_allocator_.deallocate(wrk_sync_pool_bases_);

@@ -64,6 +64,7 @@ __host__ GDAContext::GDAContext(Backend *b, unsigned int ctx_id, int gda_provide
   ipcImpl_.ipc_bases_hdp = backend->ipcImpl.ipc_bases_hdp;
   ipcImpl_.shm_size = backend->ipcImpl.shm_size;
   ipcImpl_.shm_rank = backend->ipcImpl.shm_rank;
+  ipcImpl_.mnvl_enabled = backend->ipcImpl.mnvl_enabled;
   ipcImpl_.pes_with_ipc_avail = backend->ipcImpl.pes_with_ipc_avail;
 
   ctx_id_ = ctx_id;
@@ -89,29 +90,47 @@ __device__ char* GDAContext::get_local_ptr(const void* addr, int pe) {
 }
 
 __device__ char* GDAContext::get_local_ptr_hdp(const void* addr, int pe) {
+  if (ipcImpl_.ipc_bases_hdp == nullptr)
+    return get_local_ptr(addr, pe);
+
   const char* addr_ = reinterpret_cast<const char*>(addr);
   uint64_t L_offset = addr_ - ipcImpl_.ipc_bases_hdp[ipcImpl_.shm_rank];
   return ipcImpl_.ipc_bases_hdp[pe] + L_offset;
 }
 
 __device__ uint64_t GDAContext::get_p2p_ptr(void *dest, int rank, int dst_rank){
-  if (rank == dst_rank) // 相同 GPU 的地址可以直接返回
+  if (rank == dst_rank)
     return reinterpret_cast<uint64_t>(dest);
 
-  int local_ranks = ipcImpl_.shm_size; // 获取本节点的rank数量
-  int node_src = rank / local_ranks;
-  int node_dst = dst_rank / local_ranks;
+  if (!ipcImpl_.mnvl_enabled) {
+    int local_ranks = ipcImpl_.shm_size;
+    int node_src = rank / local_ranks;
+    int node_dst = dst_rank / local_ranks;
 
-  if (node_src != node_dst) { // 先将 RDMA 的请求返回
-    return 0;
-  } else {  // 同一计算节点上的 不同 GPU 需要 IPC 映射后将指针返回
-    uint64_t L_offset = reinterpret_cast<char *>(dest) - ipcImpl_.ipc_bases[rank % local_ranks];
-    char* dst_ptr = ipcImpl_.ipc_bases[dst_rank % local_ranks] + L_offset;
-    return reinterpret_cast<uint64_t>(dst_ptr);
+    if (node_src != node_dst)
+      return 0;
+
+    uint64_t offset =
+        reinterpret_cast<char *>(dest) - ipcImpl_.ipc_bases[rank % local_ranks];
+    return reinterpret_cast<uint64_t>(
+        ipcImpl_.ipc_bases[dst_rank % local_ranks] + offset);
   }
+
+  int local_src{-1};
+  int local_dst{-1};
+  if (!ipcImpl_.isIpcAvailable(my_pe, rank, &local_src) ||
+      !ipcImpl_.isIpcAvailable(my_pe, dst_rank, &local_dst)) {
+    return 0;
+  }
+
+  uint64_t offset = reinterpret_cast<char *>(dest) - ipcImpl_.ipc_bases[local_src];
+  return reinterpret_cast<uint64_t>(ipcImpl_.ipc_bases[local_dst] + offset);
 }
 
 __device__ uint64_t GDAContext::get_p2p_ptr_hdp(void *dest, int rank, int dst_rank){
+  if (ipcImpl_.ipc_bases_hdp == nullptr)
+    return get_p2p_ptr(dest, rank, dst_rank);
+
   if (rank == dst_rank)
     return reinterpret_cast<uint64_t>(dest);
 

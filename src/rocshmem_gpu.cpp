@@ -563,7 +563,7 @@ template <typename T>
 __device__ void rocshmem_alltoall_wg(rocshmem_team_t team, T *dest,
                                      const T *source, int nelem) {
   GPU_DPRINTF("Function: rocshmem_alltoall_wg (team=%zd, dest=%p, source=%p, nelem=%d\n",
-              ctx.ctx_opaque, team, dest, source, nelem);
+              team, dest, source, nelem);
 
   get_internal_ctx(ROCSHMEM_CTX_DEFAULT)->alltoall<T>(team, dest, source, nelem);
 }
@@ -2015,19 +2015,29 @@ WAIT_DEF_GEN(uint64_t, uint64)
 // clang-format on
 
 __device__ ATTR_NO_INLINE uint64_t rocshmem_get_p2p_ptr(void *dest, int rank, int dst_rank) {
-#ifdef USE_IPC
+#if defined(USE_GDA) && defined(USE_IPC)
+  Context *ctx = reinterpret_cast<Context *>(ROCSHMEM_CTX_DEFAULT.ctx_opaque);
+  if (ctx->btype == BackendType::GDA_BACKEND) {
+    return static_cast<GDAContext *>(ctx)->get_p2p_ptr(dest, rank, dst_rank);
+  }
+  return static_cast<IPCContext *>(ctx)->get_p2p_ptr(dest, rank, dst_rank);
+#elif defined(USE_IPC)
   return static_cast<IPCContext*>(ROCSHMEM_CTX_DEFAULT.ctx_opaque)->get_p2p_ptr(dest, rank, dst_rank);
-#endif
-#ifdef USE_GDA
+#elif defined(USE_GDA)
   return static_cast<GDAContext*>(ROCSHMEM_CTX_DEFAULT.ctx_opaque)->get_p2p_ptr(dest, rank, dst_rank);
 #endif
 }
 
 __device__ ATTR_NO_INLINE uint64_t rocshmem_get_p2p_ptr_hdp(void *dest, int rank, int dst_rank) {
-#ifdef USE_IPC
+#if defined(USE_GDA) && defined(USE_IPC)
+  Context *ctx = reinterpret_cast<Context *>(ROCSHMEM_CTX_DEFAULT.ctx_opaque);
+  if (ctx->btype == BackendType::GDA_BACKEND) {
+    return static_cast<GDAContext *>(ctx)->get_p2p_ptr_hdp(dest, rank, dst_rank);
+  }
+  return static_cast<IPCContext *>(ctx)->get_p2p_ptr_hdp(dest, rank, dst_rank);
+#elif defined(USE_IPC)
   return static_cast<IPCContext*>(ROCSHMEM_CTX_DEFAULT.ctx_opaque)->get_p2p_ptr_hdp(dest, rank, dst_rank);
-#endif
-#ifdef USE_GDA
+#elif defined(USE_GDA)
   return static_cast<GDAContext*>(ROCSHMEM_CTX_DEFAULT.ctx_opaque)->get_p2p_ptr_hdp(dest, rank, dst_rank);
 #endif
 }

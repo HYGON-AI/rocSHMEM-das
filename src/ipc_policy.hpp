@@ -33,6 +33,7 @@
 #include "rocshmem/rocshmem_config.h"  // NOLINT(build/include_subdir)
 #include "mpi_instance.hpp"
 #include "memory/hip_allocator.hpp"
+#include "memory/p2p_internode.hpp"
 #include "util.hpp"
 #include "bootstrap/bootstrap.hpp"
 
@@ -49,16 +50,19 @@ class IpcOnImpl {
 
   int shm_size{0};
 
+  bool mnvl_enabled{false};
+
   char **ipc_bases{nullptr};
   char **ipc_bases_hdp{nullptr};
 
   int *pes_with_ipc_avail{nullptr};
 
   __host__ void ipcHostInit(int my_pe, const HEAP_BASES_T &heap_bases,
-                            MPI_Comm thread_comm);
+                            MPI_Comm thread_comm, size_t heap_size = 0);
 
-  __host__ void ipcHostInit(int my_pe, const HEAP_BASES_T &heap_bases, const HEAP_BASES_T &heap_bases_hdp,
-                            TcpBootstrap *bootstrap);
+  __host__ void ipcHostInit(int my_pe, const HEAP_BASES_T &heap_bases,
+                            const HEAP_BASES_T &heap_bases_hdp,
+                            TcpBootstrap *bootstrap, size_t heap_size = 0);
 
   __host__ void ipcHostStop();
 
@@ -170,16 +174,19 @@ class IpcOffImpl {
 
   uint32_t shm_size{0};
 
+  bool mnvl_enabled{false};
+
   char **ipc_bases{nullptr};
   char **ipc_bases_hdp{nullptr};
 
   int *pes_with_ipc_avail{nullptr};
 
   __host__ void ipcHostInit(int my_pe, const HEAP_BASES_T &heap_bases,
-                            MPI_Comm thread_comm) {}
+                            MPI_Comm thread_comm, size_t heap_size = 0) {}
 
-  __host__ void ipcHostInit(int my_pe, const HEAP_BASES_T &heap_bases, const HEAP_BASES_T &heap_bases_hdp,
-                            TcpBootstrap *bootstrap){}
+  __host__ void ipcHostInit(int my_pe, const HEAP_BASES_T &heap_bases,
+                            const HEAP_BASES_T &heap_bases_hdp,
+                            TcpBootstrap *bootstrap, size_t heap_size = 0){}
 
   __host__ void ipcHostStop() {}
 

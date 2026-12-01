@@ -49,6 +49,8 @@ namespace envvar {
     const var<std::string> backend("BACKEND", "");
     const var<bool> disable_mixed_ipc("DISABLE_MIXED_IPC", "", false);
     const var<bool> disable_ipc("DISABLE_IPC", "", false);
+    const var<int> ipc_mnvl("IPC_MNVL", "", 0);
+    const var<int> ipc_mnvl_npes("IPC_MNVL_NPES", "", 32);
   }  // inline namespace _base
 
   namespace bootstrap {

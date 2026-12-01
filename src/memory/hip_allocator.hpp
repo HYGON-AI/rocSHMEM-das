@@ -32,6 +32,7 @@
  */
 
 #include "rocshmem/rocshmem_config.h"  // NOLINT(build/include_subdir)
+#include "envvar.hpp"
 #include "memory_allocator.hpp"
 
 #include <hip/hip_runtime_api.h>
@@ -112,6 +113,10 @@ private:
  }
 
  static unsigned int get_malloc_flags() {
+   if (envvar::ipc_mnvl == 1) {
+     return hipDeviceMallocFinegrained;
+   }
+
 #if defined(HIP_VERSION_PATCH) && (HIP_VERSION_PATCH >= 25521)
    if (is_xdp_enabled()) {
      return hipDeviceMallocUncachedXdp;

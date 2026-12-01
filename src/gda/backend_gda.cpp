@@ -148,12 +148,14 @@ void GDABackend::select_nic() {
 
 void GDABackend::setup_ipc() {
   const auto &heap_bases{heap.get_heap_bases()};
+  auto heap_size{heap.get_size()};
   const auto &heap_bases_hdp{heap.get_heap_bases_hdp()};
 
   if (MPI_COMM_NULL != backend_comm)
-    ipcImpl.ipcHostInit(my_pe, heap_bases, backend_comm);
+    ipcImpl.ipcHostInit(my_pe, heap_bases, backend_comm, heap_size);
   else
-    ipcImpl.ipcHostInit(my_pe, heap_bases, heap_bases_hdp, backend_bootstr);
+    ipcImpl.ipcHostInit(my_pe, heap_bases, heap_bases_hdp, backend_bootstr,
+                        heap_size);
 }
 
 void GDABackend::cleanup_ipc() {

@@ -416,6 +416,8 @@ namespace envvar {
     extern const var<std::string> backend;
     extern const var<bool> disable_mixed_ipc;
     extern const var<bool> disable_ipc;
+    extern const var<int> ipc_mnvl;
+    extern const var<int> ipc_mnvl_npes;
 
     /**
      * @brief Maximum number of contexts for the application

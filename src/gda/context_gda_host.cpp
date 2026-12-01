@@ -43,7 +43,7 @@ __host__ GDAHostContext::GDAHostContext(Backend *backend,
 
   int *pes_with_ipc_avail = new int[backend->ipcImpl.shm_size];
   char** ipc_bases = new char*[b->ipcImpl.shm_size];
-  char** ipc_bases_hdp = new char*[b->ipcImpl.shm_size];
+  char** ipc_bases_hdp = nullptr;
   if (backend->ipcImpl.pes_with_ipc_avail != nullptr) {
     CHECK_HIP(hipMemcpy(pes_with_ipc_avail,
                   backend->ipcImpl.pes_with_ipc_avail,
@@ -53,16 +53,20 @@ __host__ GDAHostContext::GDAHostContext(Backend *backend,
                   backend->ipcImpl.ipc_bases,
                   backend->ipcImpl.shm_size * sizeof(char *),
                   hipMemcpyDeviceToHost));
-    CHECK_HIP(hipMemcpy(ipc_bases_hdp,
-                  backend->ipcImpl.ipc_bases_hdp,
-                  backend->ipcImpl.shm_size * sizeof(char *),
-                  hipMemcpyDeviceToHost));
+    if (backend->ipcImpl.ipc_bases_hdp != nullptr) {
+      ipc_bases_hdp = new char*[b->ipcImpl.shm_size];
+      CHECK_HIP(hipMemcpy(ipc_bases_hdp,
+                    backend->ipcImpl.ipc_bases_hdp,
+                    backend->ipcImpl.shm_size * sizeof(char *),
+                    hipMemcpyDeviceToHost));
+    }
   }
   ipcImpl_.pes_with_ipc_avail = pes_with_ipc_avail;
   ipcImpl_.ipc_bases = ipc_bases;
   ipcImpl_.ipc_bases_hdp = ipc_bases_hdp;
   ipcImpl_.shm_size = backend->ipcImpl.shm_size;
   ipcImpl_.shm_rank = backend->ipcImpl.shm_rank;
+  ipcImpl_.mnvl_enabled = backend->ipcImpl.mnvl_enabled;
 }
 
 __host__ GDAHostContext::~GDAHostContext() {
@@ -113,6 +117,9 @@ __host__ void *GDAHostContext::shmem_ptr(const void *dest, int pe) {
 }
 
 __host__ void *GDAHostContext::shmem_ptr_hdp(const void *dest, int pe) {
+  if (ipcImpl_.ipc_bases_hdp == nullptr)
+    return shmem_ptr(dest, pe);
+
   void *ret = nullptr;
   int local_pe{-1};
   if (ipcImpl_.isIpcAvailable(my_pe, pe, &local_pe)) {
