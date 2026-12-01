@@ -221,19 +221,28 @@ __host__ void IpcOnImpl::ipcHostInit(int my_pe, const HEAP_BASES_T &heap_bases,
     shm_rank = my_pe - mnvl_ranks.front();
 
     MemHandle *vec_ipc_handle = new MemHandle[shm_size];
+    MemHandle *vec_ipc_handle_hdp = new MemHandle[shm_size];
 
     char *base_heap = heap_bases[my_pe];
+    char *base_heap_hdp = heap_bases_hdp[my_pe];
     assert(heap_size);
 
     CHECK_HIP(p2pExportInterNodeBuffer(base_heap, heap_size,
                                         &vec_ipc_handle[shm_rank].inner.hsa_mem_fabric_handle));
     vec_ipc_handle[shm_rank].size = heap_size;
+    CHECK_HIP(p2pExportInterNodeBuffer(base_heap_hdp, heap_size,
+                                        &vec_ipc_handle_hdp[shm_rank].inner.hsa_mem_fabric_handle));
+    vec_ipc_handle_hdp[shm_rank].size = heap_size;
 
     size_t ipc_handle_size = sizeof(MemHandle);
     bootstr->groupAllGather(vec_ipc_handle, ipc_handle_size, mnvl_ranks);
+    bootstr->groupAllGather(vec_ipc_handle_hdp, ipc_handle_size, mnvl_ranks);
 
     char **ipc_base;
     CHECK_HIP(hipMalloc(reinterpret_cast<void **>(&ipc_base),
+                        shm_size * sizeof(char **)));
+    char **ipc_base_hdp;
+    CHECK_HIP(hipMalloc(reinterpret_cast<void **>(&ipc_base_hdp),
                         shm_size * sizeof(char **)));
 
     int hip_dev_id;
@@ -244,14 +253,19 @@ __host__ void IpcOnImpl::ipcHostInit(int my_pe, const HEAP_BASES_T &heap_bases,
         void **ipc_base_uncast = reinterpret_cast<void **>(&ipc_base[i]);
         CHECK_HIP(p2pImportInterNodeBuffer(&vec_ipc_handle[i].inner.hsa_mem_fabric_handle,
                                             hip_dev_id, ipc_base_uncast));
+        void **ipc_base_uncast_hdp = reinterpret_cast<void **>(&ipc_base_hdp[i]);
+        CHECK_HIP(p2pImportInterNodeBuffer(&vec_ipc_handle_hdp[i].inner.hsa_mem_fabric_handle,
+                                            hip_dev_id, ipc_base_uncast_hdp));
       } else {
         ipc_base[i] = base_heap;
+        ipc_base_hdp[i] = base_heap_hdp;
       }
     }
 
     ipc_bases = ipc_base;
-    ipc_bases_hdp = nullptr;
+    ipc_bases_hdp = ipc_base_hdp;
     delete[] vec_ipc_handle;
+    delete[] vec_ipc_handle_hdp;
 
     CHECK_HIP(hipMalloc(reinterpret_cast<void**>(&pes_with_ipc_avail), shm_size * sizeof(int)));
     for (int i = 0; i < shm_size; i++) {
@@ -350,6 +364,8 @@ __host__ void IpcOnImpl::ipcHostStop() {
     if (i != shm_rank) {
       if (mnvl_enabled) {
         CHECK_HIP(p2pFreeInterNodeBuffer(ipc_bases[i]));
+        if (ipc_bases_hdp != nullptr)
+          CHECK_HIP(p2pFreeInterNodeBuffer(ipc_bases_hdp[i]));
       } else {
         CHECK_HIP(hipIpcCloseMemHandle(ipc_bases[i]));
         if (ipc_bases_hdp != nullptr)

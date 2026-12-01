@@ -113,10 +113,6 @@ private:
  }
 
  static unsigned int get_malloc_flags() {
-   if (envvar::ipc_mnvl == 1) {
-     return hipDeviceMallocFinegrained;
-   }
-
 #if defined(HIP_VERSION_PATCH) && (HIP_VERSION_PATCH >= 25521)
    if (is_xdp_enabled()) {
      return hipDeviceMallocUncachedXdp;
