@@ -26,6 +26,8 @@
 
 #include <hip/hip_runtime.h>
 
+#include <cstdio>
+
 #include "backend_gda.hpp"
 #include "constants.hpp"
 #include "util.hpp"
@@ -73,7 +75,10 @@ QueuePair::QueuePair(struct ibv_pd* pd, int gda_provider) {
   // 控制是否需要刷新hdp
   const char* hdpDisableFlushEnv = getenv("ROCSHMEM_DISABLE_HDP_FLUSH");
   if (hdpDisableFlushEnv == NULL || strcmp(hdpDisableFlushEnv, "1") != 0) {
-    hipDeviceGetAttribute((int*)&gpuHdpReg, hipDeviceAttributeHdpMemFlushCntl, deviceId);
+    hipError_t hdp_err = hipDeviceGetAttribute((int*)&gpuHdpReg, hipDeviceAttributeHdpMemFlushCntl, deviceId);
+    if (hdp_err != hipSuccess) {
+      gpuHdpReg = nullptr;
+    }
   }
 
   /* Set Correct opcodes for each NIC */
