@@ -67,13 +67,10 @@ inline constexpr uint32_t GDA_SHCA_VENDOR_ID  = 0x1cb8;
 class GDABackend : public Backend {
  private:
   typedef struct dest_info {
+#if defined(U16_LID)
     int lid;
-#if defined(GDA_SHCA)
-#if defined(SHCA_U16_LID)
-    int shca_lid;
 #else
-    u17 shca_lid;
-#endif
+    u17 lid;
 #endif
     int qpn;
     int psn;
