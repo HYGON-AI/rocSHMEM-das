@@ -38,6 +38,7 @@ target_sources(
     numa_wrapper.cpp
     endian.cpp
     topology.cpp
+    xml.cpp
 )
 
 add_subdirectory(mlx5)
