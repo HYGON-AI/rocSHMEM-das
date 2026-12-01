@@ -577,18 +577,24 @@ namespace rocshmem
 
           // Get nearest numa node for this device
           ibvDevice.numaNode = -1;
-          std::filesystem::path devicePath = "/sys/bus/pci/devices/" + ibvDevice.busId + "/numa_node";
-          std::string canonicalPath = std::filesystem::canonical(devicePath).string();
-
-          if (std::filesystem::exists(canonicalPath)) {
-            std::ifstream file(canonicalPath);
-            if (file.is_open()) {
-              std::string numaNodeStr;
-              std::getline(file, numaNodeStr);
-              int numaNodeVal;
-              if (sscanf(numaNodeStr.c_str(), "%d", &numaNodeVal) == 1)
-                ibvDevice.numaNode = numaNodeVal;
-              file.close();
+          // Guard: busId may be empty if XML parsing failed and the sysfs
+          // fallback also missed. canonical() throws filesystem_error on a
+          // non-existent path, which would terminate the process with SIGABRT
+          // (no core file) — so skip NUMA lookup when busId is unknown.
+          if (!ibvDevice.busId.empty()) {
+            std::filesystem::path devicePath = "/sys/bus/pci/devices/" + ibvDevice.busId + "/numa_node";
+            std::error_code ec;
+            std::string canonicalPath = std::filesystem::canonical(devicePath, ec).string();
+            if (!ec && std::filesystem::exists(canonicalPath)) {
+              std::ifstream file(canonicalPath);
+              if (file.is_open()) {
+                std::string numaNodeStr;
+                std::getline(file, numaNodeStr);
+                int numaNodeVal;
+                if (sscanf(numaNodeStr.c_str(), "%d", &numaNodeVal) == 1)
+                  ibvDevice.numaNode = numaNodeVal;
+                file.close();
+              }
             }
           }
           ibvDeviceList.push_back(ibvDevice);
@@ -669,10 +675,13 @@ namespace rocshmem
   }
 
   std::string GetSysPathFromXml(struct ncclXml* xml, const char* tagName, const char* attrName, const char* attrValue) {
-    struct ncclXmlNode* node;
+    struct ncclXmlNode* node = NULL;
     ncclResult_t ret = xmlFindTagKv(xml, tagName, &node, attrName, attrValue);
-    if (ret != ncclSuccess) return "";
+    // xmlFindTagKv returns ncclSuccess even when nothing is found, leaving
+    // *node == NULL. Must check node != NULL before dereferencing node->parent.
+    if (ret != ncclSuccess || node == NULL) return "";
     if (node->parent) return GetSysPathFromXmlNode(node->parent);
+    return "";
   }
 
   // Inserts nodes along pcieAddress down a tree starting from root
@@ -700,12 +709,19 @@ namespace rocshmem
     static bool isInitialized = false;
     static PCIeNode pcieRoot;
     auto ibvDeviceList = GetIbvDeviceList();
+    const char* env = std::getenv("ROCSHMEM_DISABLE_AUTOTOPO");
+    bool disable_autoTopo = false;
+    if (env != nullptr) {
+        std::string val(env);
+        disable_autoTopo = !val.empty() && val != "0";
+    }
+
 
     // Build PCIe tree on first use
     if (!isInitialized) {
       struct ncclXml* xml;
-      const char* xmlTopoFile = std::getenv("NCCL_TOPO_FILE");
-      if (strncmp(ibvDeviceList[0].name.c_str(), "shca", 4) != 0 && xmlTopoFile) {
+      const char* xmlTopoFile = std::getenv("ROCSHMEM_TOPO_FILE");
+      if (!disable_autoTopo && xmlTopoFile) {
         ncclResult_t ret = xmlAlloc(&xml, NCCL_TOPO_XML_MAX_NODES);
         if (ret != ncclSuccess) return nullptr;
         ret = ncclTopoGetXmlFromFile(xmlTopoFile, xml, 1);
@@ -714,10 +730,10 @@ namespace rocshmem
 
       // Add NICs to the tree
       int numNics = rocshmem::GetNumDevices(rocshmem::EXE_NIC);
-      if (strncmp(ibvDeviceList[0].name.c_str(), "shca", 4) != 0 && xmlTopoFile) ibvDeviceList = GetIbvDeviceList(xml);
+      if (!disable_autoTopo && xmlTopoFile) ibvDeviceList = GetIbvDeviceList(xml);
       for (IbvDevice const& ibvDevice : ibvDeviceList) {
         if (!ibvDevice.hasActivePort || ibvDevice.busId == "") continue;
-        if (strncmp(ibvDeviceList[0].name.c_str(), "shca", 4) != 0 && xmlTopoFile) {
+        if (!disable_autoTopo && xmlTopoFile) {
           InsertPCIePathToTree(xml, "net", "name", ibvDevice.name.c_str(), ibvDevice.name, pcieRoot);
         } else {
           InsertPCIePathToTree(ibvDevice.busId, ibvDevice.name, pcieRoot);
@@ -728,7 +744,7 @@ namespace rocshmem
       int numGpus = rocshmem::GetNumDevices(rocshmem::EXE_GPU);
       for (int i = 0; i < numGpus; ++i) {
         char hipPciBusId[64];
-        if (strncmp(ibvDeviceList[0].name.c_str(), "shca", 4) != 0 && xmlTopoFile) {
+        if (!disable_autoTopo && xmlTopoFile) {
             InsertPCIePathToTree(xml, "gpu", "dev", std::to_string(i).c_str(), "GPU " + std::to_string(i), pcieRoot);
         } else if (hipDeviceGetPCIBusId(hipPciBusId, sizeof(hipPciBusId), i) == hipSuccess) {
           InsertPCIePathToTree(hipPciBusId, "GPU " + std::to_string(i), pcieRoot);
@@ -1007,6 +1023,12 @@ namespace rocshmem
     static std::vector<int> OamclosestNicId;
     static auto const& ibvDeviceList = GetIbvDeviceList();
     const char* pritTopo = std::getenv("ROCSHMEM_PRINT_TOPO");
+    const char* env = std::getenv("ROCSHMEM_DISABLE_AUTOTOPO");
+    bool disable_autoTopo = false;
+    if (env != nullptr) {
+        std::string val(env);
+        disable_autoTopo = !val.empty() && val != "0";
+    }
 
     int numGpus = GetNumDevices(rocshmem::EXE_GPU);
     if (gpuIndex < 0 || gpuIndex >= numGpus) return -1;
@@ -1014,7 +1036,7 @@ namespace rocshmem
     // Build closest NICs per GPU on first use
     if (!isInitialized) {
       closestNicId.resize(numGpus, -1);
-      OamclosestNicId.resize(numGpus, -1);
+      OamclosestNicId.resize(numGpus*2, -1);
 
       // Build up list of NIC bus addresses
       std::vector<std::string> ibvAddressList;
@@ -1045,13 +1067,16 @@ namespace rocshmem
 #endif
           closestNicId[i] = -1;
           OamclosestNicId[i] = -1;
+          OamclosestNicId[i+numGpus] = -1;
           continue;
         }
 
-        if (strncmp(ibvDeviceList[0].name.c_str(), "shca", 4) == 0) {
+        if (!disable_autoTopo) {
           int oamclosestIdx = -1;
           std::set<int> oamclosestNicIdxs = GetNearestDevicesInTree(hipPciBusId, ibvAddressList, 1);
           OamclosestNicId[i] = *oamclosestNicIdxs.rbegin();
+          if (*std::next(oamclosestNicIdxs.rbegin()) != *oamclosestNicIdxs.rbegin())
+            OamclosestNicId[i+numGpus] = *std::next(oamclosestNicIdxs.rbegin());
         } else {
         // Find closest NICs
         std::set<int> closestNicIdxs = GetNearestDevicesInTree(hipPciBusId, ibvAddressList);
@@ -1087,17 +1112,24 @@ namespace rocshmem
       isInitialized = true;
     }
     std::map<int, std::vector<int>> OamToGpus;
-    if (strncmp(ibvDeviceList[0].name.c_str(), "shca", 4) == 0 && GetOamToGpuMap(OamToGpus, 2) == 0) {
+    if (!disable_autoTopo && GetOamToGpuMap(OamToGpus, 2) == 0) {
         for (int oam = 0; oam < OamToGpus.size(); oam++) {
           while (!OamToGpus[oam].empty()) {
-            int gpu0 = OamToGpus[oam].back();
-            OamToGpus[oam].pop_back();
             int gpu1 = OamToGpus[oam].back();
             OamToGpus[oam].pop_back();
-            if (OamclosestNicId[gpu0] == -1 && OamclosestNicId[gpu1] != -1)
-              OamclosestNicId[gpu0] = OamclosestNicId[gpu1];
-            else if (OamclosestNicId[gpu1] == -1 && OamclosestNicId[gpu0] != -1)
-              OamclosestNicId[gpu1] = OamclosestNicId[gpu0];
+            int gpu0 = OamToGpus[oam].back();
+            OamToGpus[oam].pop_back();
+            if (OamclosestNicId[gpu0] == -1 && OamclosestNicId[gpu1] != -1) {
+              if (OamclosestNicId[gpu1+numGpus] != -1) {
+                OamclosestNicId[gpu0] = OamclosestNicId[gpu1];
+                OamclosestNicId[gpu1] = OamclosestNicId[gpu1+numGpus];
+              } else OamclosestNicId[gpu0] = OamclosestNicId[gpu1];
+            } else if (OamclosestNicId[gpu1] == -1 && OamclosestNicId[gpu0] != -1) {
+              if (OamclosestNicId[gpu0+numGpus] != -1) {
+                OamclosestNicId[gpu1] = OamclosestNicId[gpu0];
+                OamclosestNicId[gpu0] = OamclosestNicId[gpu0+numGpus];
+              } else OamclosestNicId[gpu1] = OamclosestNicId[gpu0];
+            }
           }
       }
       if (pritTopo) printf("HCU Device id: %d closest NIC id: %d name: %s\n", gpuIndex, OamclosestNicId[gpuIndex], ibvDeviceList[OamclosestNicId[gpuIndex]].name.c_str());
