@@ -25,7 +25,6 @@
 #include "topology.hpp"
 #include "ibv_wrapper.hpp"
 #include "numa_wrapper.hpp"
-#include "xml.hpp"
 
 using namespace rocshmem;
 
@@ -383,15 +382,26 @@ namespace rocshmem
     static bool isInitialized = false;
     static vector<IbvDevice> ibvDeviceList = {};
     static std::set<std::string> allowedDevices;
+    static bool isExcludeList = false;
 
     // Build list on first use
     if (!isInitialized) {
       char* allowedDevicesEnv = std::getenv("ROCSHMEM_ALLOWED_IBV_DEVICES");
       if (allowedDevicesEnv) {
-          std::stringstream ss(allowedDevicesEnv);
+          std::string envStr(allowedDevicesEnv);
+          // A leading '^' turns the list into an exclusion (blacklist): devices
+          // named in it are dropped and everything else is kept, e.g.
+          //   ^mlx5_6,mlx5_7  ->  exclude mlx5_6 and mlx5_7
+          // Without '^' it stays an inclusion (allowlist, original behavior):
+          //   mlx5_0,mlx5_1   ->  keep only mlx5_0 and mlx5_1
+          if (!envStr.empty() && envStr[0] == '^') {
+              isExcludeList = true;
+              envStr.erase(0, 1);
+          }
+          std::stringstream ss(envStr);
           std::string device;
           while (std::getline(ss, device, ',')) {
-              allowedDevices.insert(device);
+              if (!device.empty()) allowedDevices.insert(device);
           }
       }
 
@@ -408,8 +418,16 @@ namespace rocshmem
           ibvDevice.name = deviceList[i]->name;
           ibvDevice.hasActivePort = false;
 
-          if (!allowedDevices.empty() && allowedDevices.find(ibvDevice.name) == allowedDevices.end())
-              continue;
+	  if (!allowedDevices.empty()) {
+            bool inList = allowedDevices.find(ibvDevice.name) != allowedDevices.end();
+            if (isExcludeList) {
+              // Blacklist: drop if named.
+              if (inList) continue;
+            } else {
+              // Allowlist: drop unless named (original behavior).
+              if (!inList) continue;
+            }
+          }
           DPRINTF("allowed device : %s\n", ibvDevice.name.c_str());
 
           {
@@ -481,134 +499,6 @@ namespace rocshmem
     return ibvDeviceList;
   }
 
-  static vector<IbvDevice>& GetIbvDeviceList(struct ncclXml* xml)
-  {
-    static bool isInitialized = false;
-    static vector<IbvDevice> ibvDeviceList = {};
-    static std::set<std::string> allowedDevices;
-
-    // Build list on first use
-    if (!isInitialized) {
-      char* allowedDevicesEnv = std::getenv("ROCSHMEM_ALLOWED_IBV_DEVICES");
-      if (allowedDevicesEnv) {
-          std::stringstream ss(allowedDevicesEnv);
-          std::string device;
-          while (std::getline(ss, device, ',')) {
-              allowedDevices.insert(device);
-          }
-      }
-
-      // Query the number of IBV devices
-      int numIbvDevices = 0;
-      ibv_device** deviceList = ibv.get_device_list(&numIbvDevices);
-      CHECK_NNULL(deviceList, "ibv_get_device_list");
-
-      if (numIbvDevices > 0) {
-        // Loop over each device to collect information
-        for (int i = 0; i < numIbvDevices; i++) {
-          IbvDevice ibvDevice;
-          ibvDevice.devicePtr = deviceList[i];
-          ibvDevice.name = deviceList[i]->name;
-          ibvDevice.hasActivePort = false;
-
-          if (!allowedDevices.empty() && allowedDevices.find(ibvDevice.name) == allowedDevices.end())
-              continue;
-          DPRINTF("allowed device : %s\n", ibvDevice.name.c_str());
-
-          {
-            struct ibv_context *context = ibv.open_device(ibvDevice.devicePtr);
-            if (context) {
-              struct ibv_device_attr deviceAttr;
-              if (!ibv.query_device(context, &deviceAttr)) {
-                int activePort;
-                ibvDevice.gidIndex = -1;
-                for (int port = 1; port <= deviceAttr.phys_port_cnt; ++port) {
-                  struct ibv_port_attr portAttr;
-                  if (ibv.query_port(context, port, &portAttr)) continue;
-                  if (portAttr.state == IBV_PORT_ACTIVE) {
-                    activePort = port;
-                    ibvDevice.hasActivePort = true;
-                    if(portAttr.link_layer == IBV_LINK_LAYER_ETHERNET) {
-                      ibvDevice.isRoce = true;
-                      std::pair<int, std::string> gidInfo (-1, "");
-                      auto res = GetGidIndex(context, portAttr.gid_tbl_len, activePort, gidInfo);
-                      if (res == ROCSHMEM_SUCCESS) {
-                        ibvDevice.gidIndex = gidInfo.first;
-                        ibvDevice.gidDescriptor = gidInfo.second;
-                      }
-                    }
-                    break;
-                  }
-                }
-              }
-              ibv.close_device(context);
-            }
-          }
-          ibvDevice.busId = "";
-          bool is_get_busid = false;
-          if (xml) {
-            struct ncclXmlNode* node;
-            ncclResult_t ret = xmlFindTagKv(xml, "net", &node, "name", ibvDevice.name.c_str());
-            if (ret == ncclSuccess) {
-              for (; node != NULL; node = node->parent) {
-                if (strcmp(node->name, "pci") == 0) {
-                  for (int i = 0; i < node->nAttrs; ++i) {
-                    // printf("node name:%s attr:%s value:%s\n", node->name, node->attrs[i].key, node->attrs[i].value);
-                    if (strcmp(node->attrs[i].key, "busid") == 0) {
-                      ibvDevice.busId = std::string(node->attrs[i].value) ;
-                      is_get_busid = true;
-                    }
-                  }
-                }
-                if (is_get_busid) break;
-              }
-            }
-          }
-          if (!is_get_busid) {
-            std::string device_path(ibvDevice.devicePtr->dev_path);
-            if (std::filesystem::exists(device_path)) {
-              std::string pciPath = std::filesystem::canonical(device_path + "/device").string();
-              std::size_t pos = pciPath.find_last_of('/');
-              if (pos != std::string::npos) {
-                ibvDevice.busId = pciPath.substr(pos + 1);
-              }
-            }
-          }
-
-          // Get nearest numa node for this device
-          ibvDevice.numaNode = -1;
-          // Guard: busId may be empty if XML parsing failed and the sysfs
-          // fallback also missed. canonical() throws filesystem_error on a
-          // non-existent path, which would terminate the process with SIGABRT
-          // (no core file) — so skip NUMA lookup when busId is unknown.
-          if (!ibvDevice.busId.empty()) {
-            std::filesystem::path devicePath = "/sys/bus/pci/devices/" + ibvDevice.busId + "/numa_node";
-            std::error_code ec;
-            std::string canonicalPath = std::filesystem::canonical(devicePath, ec).string();
-            if (!ec && std::filesystem::exists(canonicalPath)) {
-              std::ifstream file(canonicalPath);
-              if (file.is_open()) {
-                std::string numaNodeStr;
-                std::getline(file, numaNodeStr);
-                int numaNodeVal;
-                if (sscanf(numaNodeStr.c_str(), "%d", &numaNodeVal) == 1)
-                  ibvDevice.numaNode = numaNodeVal;
-                file.close();
-              }
-            }
-          }
-          ibvDeviceList.push_back(ibvDevice);
-        }
-      } else {
-        fprintf(stderr, "[Error] No visible InfiniBand devices found.\n");
-        exit(1);
-      }
-      ibv.free_device_list(deviceList);
-      isInitialized = true;
-    }
-    return ibvDeviceList;
-  }
-
   // PCIe-related functions
   //========================================================================================
 
@@ -656,97 +546,27 @@ namespace rocshmem
     return ROCSHMEM_SUCCESS;
   }
 
-  std::string GetSysPathFromXmlNode(struct ncclXmlNode* node) {
-    std::string path;
-    bool is_get_busid = false;
-    for (int i = 0; i < node->nAttrs; ++i) {
-      if (strcmp(node->attrs[i].key, "busid") == 0) {
-        path.append(node->attrs[i].value) ;
-        is_get_busid = true;
-      }
-    }
-    if (!is_get_busid) path.append(node->name);
-    if (node->parent) {
-      std::string _path = GetSysPathFromXmlNode(node->parent);
-      return _path + "/" + path;
-    } else {
-      return path;
-    }
-  }
-
-  std::string GetSysPathFromXml(struct ncclXml* xml, const char* tagName, const char* attrName, const char* attrValue) {
-    struct ncclXmlNode* node = NULL;
-    ncclResult_t ret = xmlFindTagKv(xml, tagName, &node, attrName, attrValue);
-    // xmlFindTagKv returns ncclSuccess even when nothing is found, leaving
-    // *node == NULL. Must check node != NULL before dereferencing node->parent.
-    if (ret != ncclSuccess || node == NULL) return "";
-    if (node->parent) return GetSysPathFromXmlNode(node->parent);
-    return "";
-  }
-
-  // Inserts nodes along pcieAddress down a tree starting from root
-  static int InsertPCIePathToTree(struct ncclXml* xml,
-    const char* tagName, const char* attrName, const char* attrValue,
-    std::string const& description, PCIeNode& root)
-  {
-
-    std::istringstream iss(GetSysPathFromXml(xml, tagName, attrName, attrValue));
-    std::string token;
-
-    PCIeNode* currNode = &root;
-    while (std::getline(iss, token, '/')) {
-      auto it = (currNode->children.insert(PCIeNode(token))).first;
-      currNode = const_cast<PCIeNode*>(&(*it));
-    }
-    currNode->description = description;
-
-    return ROCSHMEM_SUCCESS;
-  }
-
   // Returns root node for PCIe tree.  Constructed on first use
   static PCIeNode* GetPCIeTreeRoot()
   {
     static bool isInitialized = false;
     static PCIeNode pcieRoot;
-    auto ibvDeviceList = GetIbvDeviceList();
-    const char* env = std::getenv("ROCSHMEM_DISABLE_AUTOTOPO");
-    bool disable_autoTopo = false;
-    if (env != nullptr) {
-        std::string val(env);
-        disable_autoTopo = !val.empty() && val != "0";
-    }
-
 
     // Build PCIe tree on first use
     if (!isInitialized) {
-      struct ncclXml* xml;
-      const char* xmlTopoFile = std::getenv("ROCSHMEM_TOPO_FILE");
-      if (!disable_autoTopo && xmlTopoFile) {
-        ncclResult_t ret = xmlAlloc(&xml, NCCL_TOPO_XML_MAX_NODES);
-        if (ret != ncclSuccess) return nullptr;
-        ret = ncclTopoGetXmlFromFile(xmlTopoFile, xml, 1);
-        if (ret != ncclSuccess) return nullptr;
-      }
-
       // Add NICs to the tree
       int numNics = rocshmem::GetNumDevices(rocshmem::EXE_NIC);
-      if (!disable_autoTopo && xmlTopoFile) ibvDeviceList = GetIbvDeviceList(xml);
+      auto const& ibvDeviceList = rocshmem::GetIbvDeviceList();
       for (IbvDevice const& ibvDevice : ibvDeviceList) {
         if (!ibvDevice.hasActivePort || ibvDevice.busId == "") continue;
-        if (!disable_autoTopo && xmlTopoFile) {
-          InsertPCIePathToTree(xml, "net", "name", ibvDevice.name.c_str(), ibvDevice.name, pcieRoot);
-        } else {
-          InsertPCIePathToTree(ibvDevice.busId, ibvDevice.name, pcieRoot);
-        }
+        InsertPCIePathToTree(ibvDevice.busId, ibvDevice.name, pcieRoot);
       }
 
       // Add GPUs to the tree
       int numGpus = rocshmem::GetNumDevices(rocshmem::EXE_GPU);
       for (int i = 0; i < numGpus; ++i) {
         char hipPciBusId[64];
-        if (!disable_autoTopo && xmlTopoFile) {
-            InsertPCIePathToTree(xml, "gpu", "dev", std::to_string(i).c_str(), "GPU " + std::to_string(i), pcieRoot);
-        } else if (hipDeviceGetPCIBusId(hipPciBusId, sizeof(hipPciBusId), i) == hipSuccess) {
+        if (hipDeviceGetPCIBusId(hipPciBusId, sizeof(hipPciBusId), i) == hipSuccess) {
           InsertPCIePathToTree(hipPciBusId, "GPU " + std::to_string(i), pcieRoot);
         }
       }
@@ -1113,24 +933,24 @@ namespace rocshmem
     }
     std::map<int, std::vector<int>> OamToGpus;
     if (!disable_autoTopo && GetOamToGpuMap(OamToGpus, 2) == 0) {
-        for (int oam = 0; oam < OamToGpus.size(); oam++) {
-          while (!OamToGpus[oam].empty()) {
-            int gpu1 = OamToGpus[oam].back();
-            OamToGpus[oam].pop_back();
-            int gpu0 = OamToGpus[oam].back();
-            OamToGpus[oam].pop_back();
-            if (OamclosestNicId[gpu0] == -1 && OamclosestNicId[gpu1] != -1) {
-              if (OamclosestNicId[gpu1+numGpus] != -1) {
-                OamclosestNicId[gpu0] = OamclosestNicId[gpu1];
-                OamclosestNicId[gpu1] = OamclosestNicId[gpu1+numGpus];
-              } else OamclosestNicId[gpu0] = OamclosestNicId[gpu1];
-            } else if (OamclosestNicId[gpu1] == -1 && OamclosestNicId[gpu0] != -1) {
-              if (OamclosestNicId[gpu0+numGpus] != -1) {
-                OamclosestNicId[gpu1] = OamclosestNicId[gpu0];
-                OamclosestNicId[gpu0] = OamclosestNicId[gpu0+numGpus];
-              } else OamclosestNicId[gpu1] = OamclosestNicId[gpu0];
-            }
+      for (int oam = 0; oam < OamToGpus.size(); oam++) {
+        while (!OamToGpus[oam].empty()) {
+          int gpu1 = OamToGpus[oam].back();
+          OamToGpus[oam].pop_back();
+          int gpu0 = OamToGpus[oam].back();
+          OamToGpus[oam].pop_back();
+          if (OamclosestNicId[gpu0] == -1 && OamclosestNicId[gpu1] != -1) {
+            if (OamclosestNicId[gpu1+numGpus] != -1) {
+              OamclosestNicId[gpu0] = OamclosestNicId[gpu1];
+              OamclosestNicId[gpu1] = OamclosestNicId[gpu1+numGpus];
+            } else OamclosestNicId[gpu0] = OamclosestNicId[gpu1];
+          } else if (OamclosestNicId[gpu1] == -1 && OamclosestNicId[gpu0] != -1) {
+            if (OamclosestNicId[gpu0+numGpus] != -1) {
+              OamclosestNicId[gpu1] = OamclosestNicId[gpu0];
+              OamclosestNicId[gpu0] = OamclosestNicId[gpu0+numGpus];
+            } else OamclosestNicId[gpu1] = OamclosestNicId[gpu0];
           }
+        }
       }
       if (pritTopo) printf("HCU Device id: %d closest NIC id: %d name: %s\n", gpuIndex, OamclosestNicId[gpuIndex], ibvDeviceList[OamclosestNicId[gpuIndex]].name.c_str());
       if (dev_name != nullptr) {
