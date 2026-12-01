@@ -144,9 +144,50 @@ __device__ void GDAContext::internal_atomic_barrier(int pe, int PE_start,
   }
 }
 
+/*
+ * internal_atomic_barrier 依赖远端 FetchAdd 累加，MS200s(XSC) 没有 RDMA atomic，
+ * 统一走基于 put 的 direct barrier（pSync 大小 ROCSHMEM_BARRIER_SYNC_SIZE = 256 足够）。
+ */
+__device__ static inline bool gda_use_direct_barrier(int gda_provider, int PE_size) {
+#if defined(GDA_XSC)
+  if (gda_provider == GDAProvider::XSC) {
+    return true;
+  }
+#endif
+  return PE_size < 64;
+}
+
+/*
+ * 只对 world 形状的 barrier 生效；同轨 team（stride = 每节点 PE 数）本身不跨轨，走原逻辑。
+ */
+__device__ bool GDAContext::use_rail_barrier(int PE_start, int stride, int PE_size) const {
+  return rail_only_ && PE_start == 0 && stride == 1 && PE_size == num_pes;
+}
+
+/*
+ * 多轨隔离组网下的 world barrier：
+ *   A. 机内 direct barrier：PE_start = node * L，stride = 1，n = L       —— put 全部走 IPC
+ *   B. 同轨 direct barrier：PE_start = local，  stride = L，n = 节点数   —— put 全部走同轨 RDMA
+ * PE p 退出 B 意味着每个节点的 (p % L) 号 PE 都已完成 A，即所有 PE 都已进入 barrier。
+ * 两段使用 pSync 中互不重叠的两半，避免一段的信号被另一段消费或清零。
+ */
+__device__ void GDAContext::rail_barrier(int64_t *pSync) {
+  const int L     = rail_local_size_;
+  const int node  = my_pe / L;
+  const int local = my_pe % L;
+  const int nodes = num_pes / L;
+
+  internal_direct_barrier(my_pe, node * L, 1, L, pSync);
+  internal_direct_barrier(my_pe, local, L, nodes, pSync + ROCSHMEM_BARRIER_SYNC_SIZE / 2);
+}
+
 __device__ void GDAContext::internal_sync(int pe, int PE_start, int stride,
                                           int PE_size, int64_t *pSync) {
-  if (PE_size < 64) {
+  if (use_rail_barrier(PE_start, stride, PE_size)) {
+    rail_barrier(pSync);
+    return;
+  }
+  if (gda_use_direct_barrier(gda_provider_, PE_size)) {
     internal_direct_barrier(pe, PE_start, stride, PE_size, pSync);
   } else {
     internal_atomic_barrier(pe, PE_start, stride, PE_size, pSync);
@@ -156,7 +197,11 @@ __device__ void GDAContext::internal_sync(int pe, int PE_start, int stride,
 __device__ void GDAContext::internal_sync_wave(int pe, int PE_start, int stride,
                                                int PE_size, int64_t *pSync) {
   if (is_thread_zero_in_wave()) {
-    if (PE_size < 64) {
+    if (use_rail_barrier(PE_start, stride, PE_size)) {
+      rail_barrier(pSync);
+      return;
+    }
+    if (gda_use_direct_barrier(gda_provider_, PE_size)) {
       internal_direct_barrier(pe, PE_start, stride, PE_size, pSync);
     } else {
       internal_atomic_barrier(pe, PE_start, stride, PE_size, pSync);
@@ -167,7 +212,15 @@ __device__ void GDAContext::internal_sync_wave(int pe, int PE_start, int stride,
 __device__ void GDAContext::internal_sync_wg(int pe, int PE_start, int stride,
                                              int PE_size, int64_t *pSync) {
   __syncthreads();
-  if (PE_size < 64) {
+  if (use_rail_barrier(PE_start, stride, PE_size)) {
+    if (is_thread_zero_in_block()) {
+      rail_barrier(pSync);
+    }
+    __threadfence_system();
+    __syncthreads();
+    return;
+  }
+  if (gda_use_direct_barrier(gda_provider_, PE_size)) {
     internal_direct_barrier_wg(pe, PE_start, stride, PE_size, pSync);
   } else {
     if (is_thread_zero_in_block()) {

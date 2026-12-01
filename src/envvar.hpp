@@ -473,6 +473,12 @@ namespace envvar {
      * @brief Sq settings
      */
     extern const var<size_t> inline_threshold;
+
+    /**
+     * @brief 8 轨隔离组网：只对「跨机且本地编号相同」的 PE 建链（RTR/RTS），
+     * 其余 QP 停留在 INIT。world barrier 自动改为 机内IPC + 同轨RDMA 两阶段。
+     */
+    extern const var<bool> rail_only;
   }  // namespace gda
 }  // namespace envvar
 }  // namespace rocshmem

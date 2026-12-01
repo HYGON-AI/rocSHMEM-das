@@ -333,6 +333,16 @@ class GDAContext : public Context {
 
   int gda_provider_{0};
 
+  /*
+   * ROCSHMEM_GDA_RAIL_ONLY=1：world barrier 改为「机内(IPC) + 同轨(RDMA)」两段，
+   * 不访问跨轨 PE。rail_local_size_ 为每节点 PE 数。
+   */
+  bool rail_only_{false};
+  int rail_local_size_{1};
+
+  __device__ bool use_rail_barrier(int PE_start, int stride, int PE_size) const;
+  __device__ void rail_barrier(int64_t *pSync);
+
   /**
    * @brief Number of Queue Pairs allocated per PE
    */

@@ -69,6 +69,9 @@ __host__ GDAContext::GDAContext(Backend *b, unsigned int ctx_id, int gda_provide
 
   ctx_id_ = ctx_id;
   gda_provider_ = gda_provider;
+
+  rail_only_ = backend->rail_only_active;
+  rail_local_size_ = backend->rail_local_size;
 }
 
 __device__ char* GDAContext::get_remote_ptr(const void* addr, int pe) {

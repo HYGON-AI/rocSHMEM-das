@@ -500,6 +500,19 @@ static void setFilesLimit() {
   return -1;
 }
 
+[[maybe_unused]] __host__ int rocshmem_gda_has_rdma_atomic() {
+  if (backend == nullptr) {
+    fprintf(stderr, "[WARNING] rocshmem_init() has not been called\n");
+    return 1;
+  }
+#if defined(USE_GDA)
+  if (backend->get_backend_type() == BackendType::GDA_BACKEND) {
+    return static_cast<GDABackend *>(backend)->has_rdma_atomic() ? 1 : 0;
+  }
+#endif
+  return 1;
+}
+
 [[maybe_unused]] __host__ int rocshmem_n_pes() {
   if (backend != nullptr) {
     return backend->getNumPEs();

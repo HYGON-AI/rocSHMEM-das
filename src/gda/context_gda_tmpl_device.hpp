@@ -138,6 +138,32 @@ __device__ void GDAContext::amo_add_dp_thread(void *dst, T value, int qp_idx, in
 
 template <typename T>
 __device__ void GDAContext::amo_set(void *dst, T value, int pe) {
+#if defined(GDA_XSC)
+  if (gda_provider_ == GDAProvider::XSC) {
+    /*
+     * MS200s 不支持 CAS，amo_swap 的 CAS 循环不可用。set 不需要旧值，
+     * 直接用 8B RDMA WRITE inline 写值（xsc_post_wqe_amo）。
+     */
+    if constexpr (sizeof(T) != 8) { printf("rocshmem::gda:amo_set not implemented for non-64bit types.\n"); abort(); }
+    int local_pe{-1};
+    if (ipcImpl_.isIpcAvailable(my_pe, pe, &local_pe)) {
+      ipcImpl_.ipcAMOSwap(reinterpret_cast<T *>(get_local_ptr(dst, local_pe)), value);
+      return;
+    }
+    bool need_turn {true};
+    uint64_t turns = __ballot(need_turn);
+    while (turns) {
+      uint8_t lane = __ffsll((unsigned long long)turns) - 1;
+      int pe_turn = __shfl(pe, lane);
+      if (pe_turn == pe) {
+        qps[pe].atomic_nofetch(get_remote_ptr(dst, pe), static_cast<int64_t>(value), 0, pe);
+        need_turn = false;
+      }
+      turns = __ballot(need_turn);
+    }
+    return;
+  }
+#endif
   amo_swap(dst, value, pe);
 }
 

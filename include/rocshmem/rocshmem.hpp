@@ -241,6 +241,16 @@ __host__ int rocshmem_n_pes();
 __host__ int rocshmem_my_pe();
 
 /**
+ * @brief Query whether the active network transport supports RDMA atomics.
+ *
+ * Returns 0 when the GDA backend runs on a provider without RDMA atomics
+ * (Yunsilicon MS200s / xsc), where atomic add/set degrade to RDMA writes of
+ * the operand. Returns 1 for every other provider and for non-GDA backends.
+ * Must be called after rocshmem_init().
+ */
+__host__ int rocshmem_gda_has_rdma_atomic();
+
+/**
  * @brief Creates an OpenSHMEM context.
  *
  * @param[in] options Options for context creation. Ignored in current design.

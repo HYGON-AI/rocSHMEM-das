@@ -43,6 +43,9 @@ QueuePair::QueuePair(struct ibv_pd* pd, int gda_provider) {
   if (envvar::gda::pcie_relaxed_ordering) {
     access |= IBV_ACCESS_RELAXED_ORDERING;
   }
+  if (gda_provider == GDAProvider::XSC) {
+    access &= ~IBV_ACCESS_REMOTE_ATOMIC;  // MS200s 不支持 RDMA atomic
+  }
   allocator.allocate((void**)&nonfetching_atomic, 8);
   allocator.allocate((void**)&fetching_atomic, 8 * FETCHING_ATOMIC_CNT);
   allocator.allocate((void**)&fetching_atomic_freelist, sizeof(FreeListT*));
@@ -115,6 +118,15 @@ QueuePair::QueuePair(struct ibv_pd* pd, int gda_provider) {
     gda_op_atomic_cs  = IBV_WR_ATOMIC_CMP_AND_SWP;
     break;
 #endif //defined(GDA_SHCA)
+#if defined(GDA_XSC)
+  case GDAProvider::XSC:
+    gda_op_rdma_write = XSCDV_MSG_OPCODE_RDMA_WRITE;
+    gda_op_rdma_read  = XSCDV_MSG_OPCODE_RDMA_READ;
+    /* MS200s 无 atomic，这两个 opcode 只用于在 xsc_post_wqe_amo 中区分 FA / CAS */
+    gda_op_atomic_fa  = XSCDV_MSG_OPCODE_RDMA_ATOMIC_FETCH_AND_ADD;
+    gda_op_atomic_cs  = XSCDV_MSG_OPCODE_RDMA_ATOMIC_CMP_AND_SWAP;
+    break;
+#endif //defined(GDA_XSC)
   default:
     assert(false /* invalid nic provider */);
   }
@@ -140,7 +152,16 @@ QueuePair::~QueuePair() {
 /******************************************************************************
  ************************ PROVIDER-SPECIFIC HELPERS ***************************
  *****************************************************************************/
+__device__ __forceinline__ void QueuePair::check_link_up() {
+  if (__builtin_expect(link_down != 0, 0)) {
+    printf("rocshmem::gda: RDMA op on unconnected QP (qpn=%u). ROCSHMEM_GDA_RAIL_ONLY=1 only "
+           "connects same-rail peers; a cross-rail peer was targeted\n", qp_num);
+    abort();
+  }
+}
+
 __device__ void QueuePair::post_wqe_rma(int pe, int32_t size, uintptr_t laddr, uintptr_t raddr, uint8_t opcode, Collectivity cy, int flag) {
+  check_link_up();
   switch (gda_provider_) {
 #if defined(GDA_IONIC)
   case GDAProvider::IONIC:
@@ -184,6 +205,11 @@ __device__ void QueuePair::post_wqe_rma_mt(int pe, int32_t size, uintptr_t laddr
     shca_post_wqe_rma(size, laddr, raddr, opcode, flag);
     return;
 #endif
+#if defined(GDA_XSC)
+  case GDAProvider::XSC:
+    xsc_post_wqe_rma(size, laddr, raddr, opcode, flag);
+    return;
+#endif
 #if defined(GDA_BNXT)
   case GDAProvider::BNXT:
     bnxt_post_wqe_rma(pe, size, laddr, raddr, opcode);
@@ -195,6 +221,7 @@ __device__ void QueuePair::post_wqe_rma_mt(int pe, int32_t size, uintptr_t laddr
 }
 
 __device__ void QueuePair::post_wqe_rma_single(int32_t size, uintptr_t laddr, uintptr_t raddr, uint8_t opcode, bool ring_db) {
+  check_link_up();
   switch (gda_provider_) {
 #if defined(GDA_BNXT)
   case GDAProvider::BNXT:
@@ -203,6 +230,7 @@ __device__ void QueuePair::post_wqe_rma_single(int32_t size, uintptr_t laddr, ui
   case GDAProvider::IONIC:
   case GDAProvider::MLX5:
   case GDAProvider::SHCA:
+  case GDAProvider::XSC:
   default:
     assert(false /* invalid nic provider */);
   }
@@ -210,6 +238,7 @@ __device__ void QueuePair::post_wqe_rma_single(int32_t size, uintptr_t laddr, ui
 
 __device__ uint64_t QueuePair::post_wqe_amo(int pe, int32_t size, uintptr_t raddr, uint8_t opcode,
                                             int64_t atomic_data, int64_t atomic_cmp, bool fetching) {
+  check_link_up();
   switch (gda_provider_) {
 #if defined(GDA_MLX5)
   case GDAProvider::MLX5:
@@ -218,6 +247,10 @@ __device__ uint64_t QueuePair::post_wqe_amo(int pe, int32_t size, uintptr_t radd
 #if defined(GDA_SHCA)
   case GDAProvider::SHCA:
     return shca_post_wqe_amo(size, raddr, opcode, atomic_data, atomic_cmp, fetching);
+#endif
+#if defined(GDA_XSC)
+  case GDAProvider::XSC:
+    return xsc_post_wqe_amo(size, raddr, opcode, atomic_data, atomic_cmp, fetching);
 #endif
 #if defined(GDA_BNXT)
   case GDAProvider::BNXT:
@@ -236,6 +269,7 @@ __device__ uint64_t QueuePair::post_wqe_amo(int pe, int32_t size, uintptr_t radd
 __device__ uint64_t QueuePair::post_wqe_amo_single(uintptr_t raddr, uint8_t opcode,
                                                    int64_t atomic_data, int64_t atomic_cmp,
                                                    bool fetching) {
+  check_link_up();
   switch (gda_provider_) {
 #if defined(GDA_BNXT)
   case GDAProvider::BNXT:
@@ -243,6 +277,7 @@ __device__ uint64_t QueuePair::post_wqe_amo_single(uintptr_t raddr, uint8_t opco
 #endif
   case GDAProvider::MLX5:
   case GDAProvider::SHCA:
+  case GDAProvider::XSC:
   case GDAProvider::IONIC:
   default:
     assert(false /* invalid nic provider */);
@@ -263,6 +298,13 @@ __device__ void QueuePair::quiet(Collectivity cy) {
   case GDAProvider::SHCA:
     if (cy == THREAD || is_thread_zero_in_wave()) {
       shca_quiet();
+    }
+    return;
+#endif
+#if defined(GDA_XSC)
+  case GDAProvider::XSC:
+    if (cy == THREAD || is_thread_zero_in_wave()) {
+      xsc_quiet();
     }
     return;
 #endif
@@ -292,6 +334,7 @@ __device__ void QueuePair::quiet_single() {
 #endif
   case GDAProvider::MLX5:
   case GDAProvider::SHCA:
+  case GDAProvider::XSC:
   case GDAProvider::IONIC:
   default:
     assert(false /* invalid nic provider */);
@@ -311,6 +354,13 @@ __device__ void QueuePair::quiet_dp_single_lane() {
   case GDAProvider::SHCA:
     if (is_thread_zero_in_wave()) {
       shca_quiet_dp_single_lane();
+    }
+    return;
+#endif
+#if defined(GDA_XSC)
+  case GDAProvider::XSC:
+    if (is_thread_zero_in_wave()) {
+      xsc_quiet_dp_single_lane();
     }
     return;
 #endif
@@ -337,6 +387,7 @@ __device__ void QueuePair::put_nbi_single(void *dest, const void *source, size_t
 __device__ void QueuePair::put_nbi_dp(void *dest, const void *source, size_t nelems) {
   uintptr_t src = reinterpret_cast<uintptr_t>(source);
   uintptr_t dst = reinterpret_cast<uintptr_t>(dest);
+  check_link_up();
   switch (gda_provider_) {
 #if defined(GDA_MLX5)
   case GDAProvider::MLX5:
@@ -346,6 +397,11 @@ __device__ void QueuePair::put_nbi_dp(void *dest, const void *source, size_t nel
 #if defined(GDA_SHCA)
   case GDAProvider::SHCA:
     shca_post_wqe_rma_dp_single_lane(nelems, src, dst, gda_op_rdma_write);
+    return;
+#endif
+#if defined(GDA_XSC)
+  case GDAProvider::XSC:
+    xsc_post_wqe_rma_dp_single_lane(nelems, src, dst, gda_op_rdma_write);
     return;
 #endif
   default:
@@ -381,6 +437,7 @@ __device__ void QueuePair::atomic_nofetch(void *dest, int64_t atomic_data, int64
 
 __device__ void QueuePair::atomic_nofetch_dp(void *dest, int64_t atomic_data, int64_t atomic_cmp, int pe) {
   uintptr_t dst = reinterpret_cast<uintptr_t>(dest);
+  check_link_up();
   switch (gda_provider_) {
 #if defined(GDA_MLX5)
   case GDAProvider::MLX5:
@@ -390,6 +447,11 @@ __device__ void QueuePair::atomic_nofetch_dp(void *dest, int64_t atomic_data, in
 #if defined(GDA_SHCA)
   case GDAProvider::SHCA:
     shca_post_wqe_amo_dp_single_lane(sizeof(int64_t), dst, gda_op_atomic_fa, atomic_data, atomic_cmp, false);
+    return;
+#endif
+#if defined(GDA_XSC)
+  case GDAProvider::XSC:
+    xsc_post_wqe_amo_dp_single_lane(sizeof(int64_t), dst, gda_op_atomic_fa, atomic_data, atomic_cmp, false);
     return;
 #endif
   default:

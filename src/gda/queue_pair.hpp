@@ -47,6 +47,9 @@
 #if defined(GDA_SHCA)
 #include "gda/shca/provider_gda_shca.hpp"
 #endif
+#if defined(GDA_XSC)
+#include "gda/xsc/provider_gda_xsc.hpp"
+#endif
 
 #include "containers/free_list.hpp"
 #include "memory/hip_allocator.hpp"
@@ -274,6 +277,43 @@ class QueuePair {
   shca_post_wqe_amo_dp_thread_single_lane(int32_t size, uintptr_t raddr, uint8_t opcode,
       int64_t atomic_data, int64_t atomic_cmp, bool fetch);
 #endif
+#if defined(GDA_XSC)
+  /*
+   * MS200s 不支持 RDMA atomic：所有 AMO 都被替换成 8B RDMA WRITE inline（"写值"语义），
+   * 调用方（GDAContext / DeepEP）负责保证写入的是绝对值而不是增量，见 amo_add 的 XSC 分支。
+   */
+  __device__ __forceinline__ void
+  xsc_wait_for_free_sq_slots(uint64_t wave_sq_counter, uint8_t num_active_lanes);
+  __device__ __forceinline__ void
+  xsc_wait_for_db_touched_eq(uint64_t target_sq_counter);
+  __device__ __forceinline__ void
+  xsc_build_rma_wqe(uint64_t my_sq_counter, uint64_t my_sq_index,
+      uintptr_t laddr, uintptr_t raddr, int32_t size, uint8_t opcode, bool signaled, int flag = 0);
+  __device__ __forceinline__ void
+  xsc_build_write_inline_wqe(uint64_t my_sq_counter, uint64_t my_sq_index,
+      uintptr_t raddr, const void *data, uint32_t size, bool signaled);
+  __device__ __forceinline__ void
+  xsc_ring_doorbell(uint64_t wave_sq_counter, uint8_t num_wqes);
+  __device__ void xsc_ring_sq_db(uint64_t sq_counter);
+  __device__ void xsc_ring_cq_db(uint64_t cq_consumer);
+  __device__ uint64_t
+  xsc_post_wqe_amo(int32_t size, uintptr_t raddr, uint8_t opcode,
+      int64_t atomic_data, int64_t atomic_cmp, bool fetch);
+  __device__ void
+  xsc_post_wqe_rma(int32_t size, uintptr_t laddr,
+      uintptr_t raddr, uint8_t opcode, int flag = 0);
+  __device__ void xsc_quiet();
+  __device__ void xsc_try_reap_cqes();
+  __device__ __forceinline__ void xsc_dp_wait_for_free_slot(uint64_t my_sq_counter);
+  __device__ void xsc_quiet_dp_single_lane();
+  __device__ void
+  xsc_post_wqe_rma_dp_single_lane(int32_t size, uintptr_t laddr,
+      uintptr_t raddr, uint8_t opcode);
+  __device__ void
+  xsc_post_wqe_amo_dp_single_lane(int32_t size, uintptr_t raddr, uint8_t opcode,
+      int64_t atomic_data, int64_t atomic_cmp, bool fetch);
+  __device__ void xsc_check_cqe(volatile uint8_t *cqe, uint64_t cq_consumer);
+#endif
 #if defined(GDA_BNXT)
 
   __device__ void bnxt_write_rma_wqe(uintptr_t raddr, uintptr_t laddr, int32_t length, uint8_t opcode);
@@ -313,6 +353,14 @@ class QueuePair {
 #endif
 
   int gda_provider_{0};
+
+  /*
+   * ROCSHMEM_GDA_RAIL_ONLY=1 时未建链（停在 INIT）的 QP 置 1。
+   * 对它下发 WQE 会被网卡拒绝或卡死，这里在入口直接报错。
+   */
+  uint8_t link_down{0};
+
+  __device__ __forceinline__ void check_link_up();
 
   /* GDAProvider::BNXT START */
   uint64_t *bnxt_dbr;
@@ -391,6 +439,22 @@ class QueuePair {
   shca_db_reg_t shca_db{};
   shca_cqe64 *shca_cq_buf{nullptr};
   uint32_t shca_fwb_bufsize;
+#endif
+#if defined(GDA_XSC)
+  /* GDAProvider::XSC START */
+  uint8_t *xsc_cq_buf{nullptr};            // CQE 数组，步长 XSC_GDA_CQE_SIZE
+  uint32_t xsc_cqn{0};
+  volatile uint32_t *xsc_sq_db{nullptr};   // 所有 QP 共享的 SQ doorbell 寄存器
+  volatile uint32_t *xsc_cq_db{nullptr};   // 所有 CQ 共享的 CQ doorbell 寄存器
+  /*
+   * MS200s 不支持 CQ overrun。xsc 两条路径每个 WQE 都置 ce=1 产生 CQE：
+   * wave 路径用 xsc_wait_for_free_sq_slots、dp 路径用 xsc_dp_wait_for_free_slot
+   * 保证 outstanding WQE <= min(SQ 深度, CQ 深度)，CQ 不会溢出。
+   * 完成计数沿用 quiet_posted/quiet_completed/sq_sunk；
+   * dp 路径的 CQ 消费可能来自多个 warp，用 xsc_cq_lock 互斥。
+   */
+  uint32_t xsc_cq_lock{0};
+  /* GDAProvider::XSC END */
 #endif
   // volatile uint32_t *dbrec_shca{nullptr};
   // uint64_t *sq_buf_shca{nullptr};
