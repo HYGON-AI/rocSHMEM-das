@@ -69,7 +69,11 @@ class GDABackend : public Backend {
   typedef struct dest_info {
     int lid;
 #if defined(GDA_SHCA)
+#if defined(SHCA_U16_LID)
+    int shca_lid;
+#else
     u17 shca_lid;
+#endif
 #endif
     int qpn;
     int psn;

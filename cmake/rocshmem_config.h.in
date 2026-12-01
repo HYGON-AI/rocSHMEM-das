@@ -46,4 +46,5 @@
 #cmakedefine GDA_BNXT
 #cmakedefine GDA_MLX5
 #cmakedefine GDA_SHCA
+#cmakedefine SHCA_U16_LID
 #cmakedefine HAVE_EXTERNAL_MPI
