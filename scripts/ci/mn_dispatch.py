@@ -33,6 +33,12 @@ NODE_SELECTOR = json.loads(os.environ.get("MN_NODE_SELECTOR") or
                            '{"ci.hygon.cn/hcu-model": "bw1100", "ci.hygon.cn/hcu-health": "ok"}')
 HCU_RESOURCE = os.environ.get("MN_HCU_RESOURCE", "hygon.com/hcu")
 RDMA_RESOURCE = os.environ.get("MN_RDMA_RESOURCE", "rdma/hca_shared_devices_a")
+# worker pod 规格：容器内 /dev/shm 是 memory-backed，会算进内存上限，所以两者一起看
+W_CPU_REQ = os.environ.get("MN_WORKER_CPU_REQ", "64")
+W_CPU_LIM = os.environ.get("MN_WORKER_CPU_LIM", "128")
+W_MEM_REQ = os.environ.get("MN_WORKER_MEM_REQ", "128Gi")
+W_MEM_LIM = os.environ.get("MN_WORKER_MEM_LIM", "512Gi")
+W_SHM = os.environ.get("MN_WORKER_SHM", "64Gi")
 NODES = int(os.environ.get("MN_NODES") or 2)
 CARDS = int(os.environ.get("MN_CARDS_PER_NODE") or 8)
 IMAGE = os.environ.get("MN_IMAGE", "")
@@ -118,10 +124,10 @@ def task(i):
                     ],
                     "command": ["bash", "-lc", CMD],
                     "resources": {
-                        "requests": {"cpu": "32", "memory": "64Gi",
+                        "requests": {"cpu": W_CPU_REQ, "memory": W_MEM_REQ,
                                      HCU_RESOURCE: str(CARDS),
                                      RDMA_RESOURCE: "1"},
-                        "limits": {"cpu": "64", "memory": "192Gi",
+                        "limits": {"cpu": W_CPU_LIM, "memory": W_MEM_LIM,
                                    HCU_RESOURCE: str(CARDS),
                                    RDMA_RESOURCE: "1"},
                     },
@@ -132,7 +138,7 @@ def task(i):
                 }],
                 "volumes": [
                     {"name": "ci-public", "persistentVolumeClaim": {"claimName": "ci-public"}},
-                    {"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": "32Gi"}},
+                    {"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": W_SHM}},
                 ],
             },
         },
