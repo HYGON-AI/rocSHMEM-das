@@ -84,6 +84,13 @@ def _do(req, raw):
         return json.loads(payload or b"{}")
 
 
+# The ARC 16-card pool mounts its placement and workload lifecycle policy here.
+if os.environ.get("MN_ARC_MANAGED") == "1":
+    sys.path.insert(0, "/script")
+    from arc_dispatch_policy import managed_api
+    api = managed_api(api)
+
+
 def task(i):
     task_spec = {
         "name": "w%d" % i,
