@@ -143,6 +143,20 @@ IPCBackend::~IPCBackend() {
 int IPCBackend::backend_can_run(MPI_Comm comm, TcpBootstrap* bootstrap) {
   int ret = ROCSHMEM_ERROR;
 
+  // Supernode (MNVL): PEs on different nodes are reachable through IPC
+  // fabric handles, so the whole world only has to fit in one MNVL domain.
+  if (envvar::ipc_mnvl == 1) {
+    int world_size = 0;
+    if (comm != MPI_COMM_NULL) {
+      mpilib_ftable_.Comm_size(comm, &world_size);
+    } else if (bootstrap != nullptr) {
+      world_size = bootstrap->getNranks();
+    }
+    if (world_size > 0 && world_size <= envvar::ipc_mnvl_npes) {
+      return ROCSHMEM_SUCCESS;
+    }
+  }
+
   if (comm != MPI_COMM_NULL) {
     int comm_size;
     mpilib_ftable_.Comm_size(comm, &comm_size);
