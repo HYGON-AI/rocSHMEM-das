@@ -139,6 +139,13 @@ __device__ void GDAContext::fcollect_wg_das(rocshmem_team_t team, T *dst, const 
 
   ActiveWFInfo wf_info(ctx_id_, ThreadScope::wg);
 
+  if (!constmem.pxn_enabled && try_fcollectmem_same_slot_wg_nopxn(
+          team_obj, dst, src, static_cast<size_t>(nelems) * sizeof(T),
+          static_cast<size_t>(elem_offset) * sizeof(T),
+          static_cast<size_t>(elem_count) * sizeof(T))) {
+    return;
+  }
+
   // Chunk the linear path below instead of selecting the synchronization-heavy
   // hierarchical path solely because more workgroups are active.
   if (pe_size >= 4 && static_cast<size_t>(elem_count) * sizeof(T) >= kHierarchicalMinBytes) {
@@ -163,7 +170,7 @@ __device__ void GDAContext::fcollect_wg_das(rocshmem_team_t team, T *dst, const 
     const int offset = elem_offset + processed;
     for (int rank = 0; rank < pe_size; rank++) {
       int dest_pe = team_obj->get_pe_in_world(rank);
-      internal_putmem_nbi_wg(&dst[my_pe_in_team * nelems + offset], src + offset, count * sizeof(T),
+      internal_putmem_nbi_wg(&dst[static_cast<size_t>(my_pe_in_team) * nelems + offset], src + offset, count * sizeof(T),
                              dest_pe, dest_pe, wf_info);
     }
 

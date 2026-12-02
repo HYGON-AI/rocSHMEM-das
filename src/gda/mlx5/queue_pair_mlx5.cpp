@@ -27,6 +27,7 @@
 #include "util.hpp"
 
 #include "gda/endian.hpp"
+#include "gda/collectives/fcollect_internal.hpp"
 #include "gda/queue_pair.hpp"
 
 namespace rocshmem {
@@ -403,6 +404,65 @@ __device__ uint64_t QueuePair::mlx5_post_wqe_amo_single(uintptr_t raddr,
   }
 
   return fetching ? *atomic_laddr : 0;
+}
+
+
+// These helpers never spin while holding a QP lock. All WQEs request a CQE.
+__device__ uint64_t QueuePair::fcollect_completed_locked() {
+  const uint64_t post = mlx5_sq.post;
+  auto *cqe = mlx5_cq.buf;
+  const uint32_t word = __hip_atomic_load(reinterpret_cast<uint32_t*>(&cqe->wqe_counter),
+      __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+  const uint8_t opcode = word >> 28;
+  if (opcode != MLX5_CQE_INVALID && opcode != MLX5_CQE_REQ)
+    mlx5_print_cqe_error(cqe, opcode);
+  return fcollect_completed_prefix(post,
+      endian::from_be(static_cast<__be16>(word)), opcode != MLX5_CQE_INVALID);
+}
+
+__device__ bool QueuePair::fcollect_test(uint64_t ticket) {
+  if (__hip_atomic_exchange(&mlx5_sq.lock, 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) return false;
+  const bool done = fcollect_completed_locked() >= ticket;
+  release_lock(&mlx5_sq.lock);
+  return done;
+}
+
+
+__device__ bool QueuePair::fcollect_try_put(void *dest, const void *source,
+    size_t bytes, uint64_t *ticket) {
+  if (__hip_atomic_exchange(&mlx5_sq.lock, 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) return false;
+  if (mlx5_sq.post - fcollect_completed_locked() >= mlx5_sq.depth) {
+    release_lock(&mlx5_sq.lock); return false;
+  }
+  auto [address, key] = get_raddr_info(dest);
+  const bool inlined = gda_mlx5_wqe_rma::can_inline(gda_op_rdma_write, bytes, inline_threshold);
+  const uint32_t local_key = inlined ? 0 : get_lkey(reinterpret_cast<uintptr_t>(source));
+  const uint16_t index = mlx5_sq.post;
+  gda_mlx5_wqe wqe{index, gda_op_rdma_write, qp_num, MLX5_WQE_CTRL_CQ_UPDATE,
+      address, byteswap<uint32_t>(key), reinterpret_cast<uintptr_t>(source),
+      byteswap<uint32_t>(local_key), static_cast<uint32_t>(bytes), inlined};
+  mlx5_sq.buf[index & mlx5_sq.depth_mask] = wqe;
+  *ticket = ++mlx5_sq.post;
+  mlx5_ring_doorbell(mlx5_sq.post, mlx5_sq.buf[index & mlx5_sq.depth_mask]);
+  release_lock(&mlx5_sq.lock);
+  return true;
+}
+
+__device__ bool QueuePair::fcollect_try_ready(long *dest, uint64_t *ticket) {
+  if (__hip_atomic_exchange(&mlx5_sq.lock, 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)) return false;
+  if (mlx5_sq.post - fcollect_completed_locked() >= mlx5_sq.depth) {
+    release_lock(&mlx5_sq.lock); return false;
+  }
+  auto [address, key] = get_raddr_info(dest);
+  const uint16_t index = mlx5_sq.post;
+  gda_mlx5_wqe wqe{index, gda_op_atomic_fa, qp_num, MLX5_WQE_CTRL_CQ_UPDATE,
+      address, byteswap<uint32_t>(key), uint64_t{1}, uint64_t{0},
+      reinterpret_cast<uintptr_t>(nonfetching_atomic), byteswap<uint32_t>(nonfetching_atomic_lkey)};
+  mlx5_sq.buf[index & mlx5_sq.depth_mask] = wqe;
+  *ticket = ++mlx5_sq.post;
+  mlx5_ring_doorbell(mlx5_sq.post, mlx5_sq.buf[index & mlx5_sq.depth_mask]);
+  release_lock(&mlx5_sq.lock);
+  return true;
 }
 
 }  // namespace rocshmem
