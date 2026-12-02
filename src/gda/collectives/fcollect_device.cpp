@@ -44,8 +44,11 @@ struct FcollectPendingRanks {
 };
 // Compress out the owning IPC slot, then distribute the remaining sources
 // cyclically across consumer waves. Every non-owner source has one reader.
-__host__ __device__ constexpr int fcollect_consumer_rank(int index,int width,int slot) {
-  const int domain=index/(width-1), peer=index%(width-1);
+__host__ __device__ constexpr int fcollect_consumer_rank(
+    int index,int width,int slot,int first_domain,int domains) {
+  int domain=index/(width-1)+first_domain;
+  if(domain>=domains) domain-=domains;
+  const int peer=index%(width-1);
   return domain*width+peer+(peer>=slot);
 }
 
@@ -454,7 +457,7 @@ __device__ __noinline__ bool GDAContext::try_fcollectmem_same_slot_wg_nopxn(
         const size_t off=offset_bytes+k*slice_bytes;
         const size_t len=min(slice_bytes,count_bytes-k*slice_bytes);
         for(int i=worker;i<domains*(width-1);i+=workers) {
-          const int rank=fcollect_consumer_rank(i,width,slot);
+          const int rank=fcollect_consumer_rank(i,width,slot,mine,domains);
           if(is_thread_zero_in_wave())
             while(fcollect_load(&ready[rank])<base+static_cast<long>(k)+1) {}
           __builtin_amdgcn_wave_barrier();
