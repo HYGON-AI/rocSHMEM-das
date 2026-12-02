@@ -7,6 +7,6 @@
 # ͳһʹ�� U16 LID��u17 LID �� SHCA ��Ⱥ���赥���� gda_shca ����
 set -e
 
-script_path=$(dirname "$(realpath $0)")
+script_path=$(dirname -- "$(realpath -- "$0")")
 
 source "$script_path/gda" -DGDA_MLX5=ON -DGDA_SHCA=ON -DGDA_XSC=ON "$@"

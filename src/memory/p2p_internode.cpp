@@ -86,7 +86,7 @@ static bool loadTopoFile() {
     if (!__atomic_load_n(&topoInited, __ATOMIC_ACQUIRE)) {
         memset(topoNet, 0, sizeof(topoNet));
         int fd = open("/sys/class/hsd/hsd/link_topo", O_RDONLY);
-        if (fd > 0) {
+        if (fd >= 0) {
             int ofs = 0;
             int total = sizeof(topoNet) - 1;
             while (1) {

@@ -4,6 +4,6 @@
 
 set -e
 
-script_path=$(dirname "$(realpath $0)")
+script_path=$(dirname -- "$(realpath -- "$0")")
 
 source "$script_path/gda" -DGDA_SHCA=ON -DU16_LID=OFF "$@"
