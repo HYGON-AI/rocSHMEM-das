@@ -1,0 +1,12 @@
+#!/bin/bash
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
+# MLX5 + SHCA + XSC ����һ������ʱ�� ROCSHMEM_GDA_PROVIDER=mlx5|shca|xsc ѡ��
+# ��Ҫ infiniband/shca_dv.h �� infiniband/xscdv.h��mlx5dv.h �ֿ��Դ��������Ϊ����ʱ dlopen��
+# ͳһʹ�� U16 LID��u17 LID �� SHCA ��Ⱥ���赥���� gda_shca ����
+set -e
+
+script_path=$(dirname -- "$(realpath -- "$0")")
+
+source "$script_path/gda" -DGDA_MLX5=ON -DGDA_SHCA=ON -DGDA_XSC=ON "$@"

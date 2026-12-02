@@ -32,6 +32,7 @@
  */
 
 #include "rocshmem/rocshmem_config.h"  // NOLINT(build/include_subdir)
+#include "envvar.hpp"
 #include "memory_allocator.hpp"
 
 #include <hip/hip_runtime_api.h>

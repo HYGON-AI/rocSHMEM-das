@@ -36,6 +36,8 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR AND
   message(FATAL_ERROR "In-source build")
 endif()
 
+add_compile_options(-Wno-return-type -Wno-unused-result)
+
 ###############################################################################
 # CONFIGURATION OPTIONS
 ###############################################################################
@@ -73,6 +75,8 @@ option(GDA_IONIC "Build for the IONIC RDMA provider" OFF)
 option(GDA_BNXT "Build for Broadcom RDMA provider" OFF)
 option(GDA_MLX5 "Build for Mellanox MLX5 RDMA provider" OFF)
 option(GDA_SHCA "Build for Dawning SHCA RDMA provider" OFF)
+option(GDA_XSC "Build for Yunsilicon XSC (xscale/MS200s) RDMA provider" OFF)
+option(U16_LID  "Build for NIC QP u16 lid" ON)
 
 set(USE_EXTERNAL_MPI AUTO CACHE STRING "Link with an external MPI (required if used MPI is ABI incompatible with Open MPI v5)")
 set_property(CACHE USE_EXTERNAL_MPI PROPERTY STRINGS AUTO ON OFF)
@@ -109,6 +113,9 @@ rocm_setup_version(VERSION ${VERSION_STRING})
 include(cmake/rocm_local_targets.cmake)
 
 set(DEFAULT_GPUS
+    gfx92a;
+    gfx926;
+    gfx928;
     gfx936;
     gfx938)
 

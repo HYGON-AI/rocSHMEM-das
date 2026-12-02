@@ -49,6 +49,8 @@ namespace envvar {
     const var<std::string> backend("BACKEND", "");
     const var<bool> disable_mixed_ipc("DISABLE_MIXED_IPC", "", false);
     const var<bool> disable_ipc("DISABLE_IPC", "", false);
+    const var<int> ipc_mnvl("IPC_MNVL", "", 0);
+    const var<int> ipc_mnvl_npes("IPC_MNVL_NPES", "", 32);
   }  // inline namespace _base
 
   namespace bootstrap {
@@ -72,6 +74,7 @@ namespace envvar {
     const var<size_t> num_qps_default_ctx("NUM_QPS_DEFAULT_CTX", "", 1);
     const var<size_t> num_qps_per_pe_usr_ctx("NUM_QPS_PER_PE_USR_CTX", "", 1);
     const var<size_t> inline_threshold("RDMA_INLINE_THRESHOLD", "", 8);
+    const var<bool> rail_only("RAIL_ONLY", "", false);
   }  // namespace gda
 
   namespace _detail {

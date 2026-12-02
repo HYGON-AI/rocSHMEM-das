@@ -148,12 +148,14 @@ void GDABackend::select_nic() {
 
 void GDABackend::setup_ipc() {
   const auto &heap_bases{heap.get_heap_bases()};
+  auto heap_size{heap.get_size()};
   const auto &heap_bases_hdp{heap.get_heap_bases_hdp()};
 
   if (MPI_COMM_NULL != backend_comm)
-    ipcImpl.ipcHostInit(my_pe, heap_bases, backend_comm);
+    ipcImpl.ipcHostInit(my_pe, heap_bases, backend_comm, heap_size);
   else
-    ipcImpl.ipcHostInit(my_pe, heap_bases, heap_bases_hdp, backend_bootstr);
+    ipcImpl.ipcHostInit(my_pe, heap_bases, heap_bases_hdp, backend_bootstr,
+                        heap_size);
 }
 
 void GDABackend::cleanup_ipc() {
@@ -557,6 +559,9 @@ GDAProvider GDABackend::requested_provider() {
     if (envstr.find("shca") != std::string::npos) {
       return GDAProvider::SHCA;
     }
+    if (envstr.find("xsc") != std::string::npos) {
+      return GDAProvider::XSC;
+    }
   }
   return GDAProvider::UNSET;
 }
@@ -587,6 +592,13 @@ bool GDABackend::device_matches_provider_vendor(GDAProvider provider,
       expected_vendor_id = GDA_SHCA_VENDOR_ID;
       vendor_name = "SHCA/Dawning";
       break;
+    case GDAProvider::XSC:
+      if (device_name == nullptr || strstr(device_name, GDA_XSC_DEVICE_NAME_PREFIX) == nullptr) {
+        DPRINTF("Skipping device %s (not an %s device)\n",
+                device_name ? device_name : "(null)", GDA_XSC_DEVICE_NAME_PREFIX);
+        return false;
+      }
+      return true;
     case GDAProvider::UNSET:
       // UNSET accepts any vendor
       return true;
@@ -721,10 +733,24 @@ int GDABackend::backend_can_run() {
   }
 #endif //defined(GDA_SHCA)
 
+#if defined(GDA_XSC)
+  if (requested == GDAProvider::UNSET || requested == GDAProvider::XSC) {
+    handle = xsc_dv_dlopen();
+    if (handle) {
+      auto ret = has_active_ib_interface(GDAProvider::XSC);
+//      dlclose(handle); //TODO: unloading the lib crashes the next call to ibv_open_device
+      if (ret) return ROCSHMEM_SUCCESS;
+      DPRINTF("XSC DV library found but no active InfiniBand interface available\n");
+    }
+  }
+#endif //defined(GDA_XSC)
+
   return ROCSHMEM_ERROR;
 }
 
 void GDABackend::setup_ibv() {
+  setup_rail_only();
+
   open_dv_libs();
 
   open_ib_device();
@@ -777,6 +803,11 @@ void GDABackend::cleanup_ibv() {
       CHECK_HIP(hipFree(bnxt_scqs[i].buf));
       CHECK_HIP(hipFree(bnxt_rcqs[i].buf));
     }
+#if defined(GDA_XSC)
+  } else if (gda_provider == GDAProvider::XSC) {
+    /* XSC 的 CQ/WQ buffer 由我们自己分配并通过 umem 注册，不使用 parent domain */
+    xsc_cleanup_queues();
+#endif
   } else {
     for (int i = 0; i < qps.size(); i++) {
       err = ibv.destroy_qp(qps[i]);
@@ -863,8 +894,20 @@ void GDABackend::open_dv_libs() {
     }
   }
 #endif // defined(GDA_SHCA)
+
+#if defined(GDA_XSC)
+  if (gda_provider == GDAProvider::UNSET
+  && (requested == GDAProvider::UNSET || requested == GDAProvider::XSC)) {
+    ret = xsc_dv_dl_init();
+    if (ret == ROCSHMEM_SUCCESS) {
+      gda_provider = GDAProvider::XSC;
+    } else {
+      DPRINTF("Initializing rocSHMEM XSC GDA support failed\n");
+    }
+  }
+#endif // defined(GDA_XSC)
   if (gda_provider == GDAProvider::UNSET) {
-    printf("rocshmem::gda:open_dv_libs: no DV library could dlopen for IONIC, BNXT, or MLX5 GDA support\n");
+    printf("rocshmem::gda:open_dv_libs: no DV library could dlopen for IONIC, BNXT, MLX5, SHCA or XSC GDA support\n");
     exit(1);
   }
 }
@@ -883,20 +926,16 @@ void GDABackend::close_dv_libs() {
   if (shcadv_handle_ != nullptr)
     dlclose(shcadv_handle_);
 #endif
+#if defined(GDA_XSC)
+  if (xscdv_handle_ != nullptr)
+    dlclose(xscdv_handle_);
+#endif
   gda_provider = GDAProvider::UNSET;
 }
 
 void GDABackend::exchange_qp_dest_info() {
   for (int i = 0; i < qps.size(); i++) {
-#if defined(GDA_SHCA) // TODO: shca 3.x will support the same ibverbs.
-    // if (gda_provider == GDAProvider::SHCA) {
-       dest_info[i].shca_lid = portinfo.lid;
-    // }
-#else
-    // if (gda_provider != GDAProvider::SHCA) {
-       dest_info[i].lid = portinfo.lid;
-    // }
-#endif
+    dest_info[i].lid = portinfo.lid;
     dest_info[i].qpn = qps[i]->qp_num;
     dest_info[i].psn = 0;
     dest_info[i].gid = gid;
@@ -917,6 +956,9 @@ void GDABackend::setup_heap_memory_rkey() {
 
   if (envvar::gda::pcie_relaxed_ordering) {
     access |= IBV_ACCESS_RELAXED_ORDERING;
+  }
+  if (gda_provider == GDAProvider::XSC) {
+    access &= ~IBV_ACCESS_REMOTE_ATOMIC;  // MS200s 不支持 RDMA atomic
   }
   heap_mr = ibv.reg_mr(pd_orig, base_heap, heap.get_size(), access);
   CHECK_NNULL(heap_mr, "ibv_reg_mr");
@@ -951,6 +993,9 @@ void GDABackend::setup_hdp_heap_memory_rkey() {
 
   if (envvar::gda::pcie_relaxed_ordering) {
     access |= IBV_ACCESS_RELAXED_ORDERING;
+  }
+  if (gda_provider == GDAProvider::XSC) {
+    access &= ~IBV_ACCESS_REMOTE_ATOMIC;  // MS200s 不支持 RDMA atomic
   }
   heap_mr_hdp = ibv.reg_mr(pd_orig, base_heap, heap.get_size_hdp(), access);
   CHECK_NNULL(heap_mr_hdp, "ibv_reg_mr");
@@ -1007,6 +1052,7 @@ void GDABackend::setup_gpu_qps() {
 
   for (size_t i = 0; i < qp_objs_count; i++) {
     new (&host_qps[i]) QueuePair(pd_orig, gda_provider);
+    host_qps[i].link_down = qp_needs_connect(i) ? 0 : 1;
     CHECK_HIP(hipMemcpy(&gpu_qps[i], &host_qps[i], sizeof(QueuePair), hipMemcpyDefault));
 
     initialize_gpu_qp(&gpu_qps[i], i);
@@ -1111,6 +1157,73 @@ void GDABackend::validate_ib_device() {
       exit(1);
     }
   }
+
+#if defined(GDA_XSC)
+  if (gda_provider == GDAProvider::XSC) {
+    if (strstr(nicname, GDA_XSC_DEVICE_NAME_PREFIX) == nullptr) {
+      printf("%s GDAProvider::XSC requested but a non-xscale device is selected\n", debug_str.c_str());
+      exit(1);
+    }
+    if (envvar::sq_size > XSC_GDA_MAX_QP_DEPTH) {
+      printf("%s ROCSHMEM_SQ_SIZE=%u exceeds MS200s max QP depth %u\n",
+             debug_str.c_str(), (uint32_t)envvar::sq_size, XSC_GDA_MAX_QP_DEPTH);
+      exit(1);
+    }
+  }
+#endif
+}
+
+void GDABackend::setup_rail_only() {
+  rail_only_active = false;
+  rail_local_size  = 1;
+
+  if (!envvar::gda::rail_only) {
+    return;
+  }
+
+  /* 节点内 PE 数取 IPC 域大小；rocSHMEM 本身也按 pe % shm_size 计算本地编号（PE 需按节点连续编号） */
+  const int local_size = static_cast<int>(ipcImpl.shm_size);
+  if (local_size <= 1) {
+    if (my_pe == 0) {
+      fprintf(stderr, "[rocshmem] ROCSHMEM_GDA_RAIL_ONLY=1 ignored: IPC domain size=%d. "
+              "rail_only relies on IPC for intra-node peers (do not set ROCSHMEM_DISABLE_IPC).\n",
+              local_size);
+    }
+    return;
+  }
+  if (ipcImpl.mnvl_enabled) {
+    fprintf(stderr, "[rocshmem] ROCSHMEM_GDA_RAIL_ONLY=1 is not supported with ROCSHMEM_IPC_MNVL=1\n");
+    exit(1);
+  }
+  if (num_pes % local_size != 0) {
+    fprintf(stderr, "[rocshmem] ROCSHMEM_GDA_RAIL_ONLY=1: num_pes=%d is not a multiple of PEs per node=%d\n",
+            num_pes, local_size);
+    exit(1);
+  }
+  /* rail barrier 把 barrier_sync 拆成两半分别给「机内」和「同轨」两段使用 */
+  const int num_nodes = num_pes / local_size;
+  if (local_size > static_cast<int>(ROCSHMEM_BARRIER_SYNC_SIZE / 2) ||
+      num_nodes  > static_cast<int>(ROCSHMEM_BARRIER_SYNC_SIZE / 2)) {
+    fprintf(stderr, "[rocshmem] ROCSHMEM_GDA_RAIL_ONLY=1: PEs per node (%d) and nodes (%d) must be <= %zu\n",
+            local_size, num_nodes, ROCSHMEM_BARRIER_SYNC_SIZE / 2);
+    exit(1);
+  }
+
+  rail_only_active = true;
+  rail_local_size  = local_size;
+  if (my_pe == 0) {
+    fprintf(stderr, "[rocshmem] ROCSHMEM_GDA_RAIL_ONLY=1: %d nodes x %d PEs, "
+            "RDMA connects same-local-index peers only, intra-node peers use IPC\n",
+            num_nodes, local_size);
+  }
+}
+
+bool GDABackend::qp_needs_connect(int qp_idx) const {
+  if (!rail_only_active) {
+    return true;
+  }
+  const int dst_pe = qp_idx % num_pes;  // qps 按 [slot][pe] 排布
+  return (dst_pe % rail_local_size) == (my_pe % rail_local_size);
 }
 
 void GDABackend::modify_qps_reset_to_init() {
@@ -1133,9 +1246,17 @@ void GDABackend::modify_qps_reset_to_init() {
             | IBV_QP_PORT
             | IBV_QP_ACCESS_FLAGS;
 
+  if (gda_provider == GDAProvider::XSC) {
+    attr.qp_access_flags &= ~IBV_ACCESS_REMOTE_ATOMIC;
+  }
+
   for (int i =0; i < qps.size() ; i++) {
     if (gda_provider == GDAProvider::BNXT) {
       err = bnxt_re_dv.modify_qp(qps[i], &attr, attr_mask, 0, 0);
+#if defined(GDA_XSC)
+    } else if (gda_provider == GDAProvider::XSC) {
+      err = xscdv.devx_modify_qp(qps[i], &attr, attr_mask);
+#endif
     } else {
       err = ibv.modify_qp(qps[i], &attr, attr_mask);
     }
@@ -1160,13 +1281,31 @@ void GDABackend::modify_qps_init_to_rtr() {
     attr.max_dest_rd_atomic = 1;
   }
 
-  if (portinfo.link_layer == IBV_LINK_LAYER_ETHERNET) {
+  /*
+   * 不论 link_layer 报告什么都带 GRH，sl 默认 0
+   * （ROCSHMEM_IB_SL 可覆盖）。其他 provider 保持原逻辑。
+   */
+  bool use_grh = portinfo.link_layer == IBV_LINK_LAYER_ETHERNET;
+#if defined(GDA_XSC)
+  if (gda_provider == GDAProvider::XSC) {
+    use_grh = true;
+  }
+#endif
+
+  if (use_grh) {
     attr.ah_attr.grh.sgid_index = gid_index;
     attr.ah_attr.is_global      = 1;
     attr.ah_attr.grh.hop_limit  = 1;
     attr.ah_attr.sl             = 1;
     attr.ah_attr.grh.traffic_class = envvar::gda::traffic_class;
   }
+#if defined(GDA_XSC)
+  if (gda_provider == GDAProvider::XSC) {
+    const char *user_sl = std::getenv("ROCSHMEM_IB_SL");
+    attr.ah_attr.sl = user_sl ? atoi(user_sl) : 0;
+    attr.ah_attr.dlid = portinfo.lid;
+  }
+#endif
 
   attr_mask = IBV_QP_STATE
             | IBV_QP_PATH_MTU
@@ -1177,30 +1316,61 @@ void GDABackend::modify_qps_init_to_rtr() {
             | IBV_QP_MIN_RNR_TIMER;
 
   for (int i = 0; i < qps.size(); i++) {
+    if (!qp_needs_connect(i)) {
+      continue;  // rail_only：跨轨/机内其他 PE 不建链，QP 保持 INIT
+    }
     attr.rq_psn      = dest_info[i].psn;
     attr.dest_qp_num = dest_info[i].qpn;
 
-    if (portinfo.link_layer == IBV_LINK_LAYER_ETHERNET) {
+    if (use_grh) {
       memcpy(&attr.ah_attr.grh.dgid, &dest_info[i].gid, 16);
     } else {
-#if defined(GDA_SHCA) // TODO: shca 3.x will support the same ibverbs.
-      // if (gda_provider == GDAProvider::SHCA) {
-         attr.ah_attr.dlid = dest_info[i].shca_lid;
-      // }
-#else
-      // if (gda_provider != GDAProvider::SHCA) {
-         attr.ah_attr.dlid = dest_info[i].lid;
-      // }
-#endif
+      attr.ah_attr.dlid = dest_info[i].lid;
     }
 
     if (gda_provider == GDAProvider::BNXT) {
       err = bnxt_re_dv.modify_qp(qps[i], &attr, attr_mask, 0, 0);
+#if defined(GDA_XSC)
+    } else if (gda_provider == GDAProvider::XSC) {
+      err = xscdv.devx_modify_qp(qps[i], &attr, attr_mask);
+#endif
     } else {
       err = ibv.modify_qp(qps[i], &attr, attr_mask);
     }
+    if (err != 0) {
+      dump_rtr_attr(i, &attr, attr_mask);
+    }
     CHECK_ZERO(err, "modify_qp (RTR)");
   }
+}
+
+/* RTR 失败时打印全部路径参数，EINVAL 通常是 GID/MTU/sl/dlid 之一不合法 */
+void GDABackend::dump_rtr_attr(int qp_idx, struct ibv_qp_attr *attr, int attr_mask) {
+  auto gid_str = [](const uint8_t *raw, char *buf) {
+    for (int b = 0; b < 16; b++) {
+      sprintf(buf + b * 3, "%02x%c", raw[b], b == 15 ? '\0' : ':');
+    }
+  };
+  char sgid[48], dgid[48];
+  gid_str(gid.raw, sgid);
+  gid_str(attr->ah_attr.grh.dgid.raw, dgid);
+
+  fprintf(stderr,
+          "[RTR dump] dev=%s port=%d link_layer=%s qp[%d] local_qpn=0x%x\n"
+          "  attr_mask=0x%x path_mtu=%d(active=%d max=%d) dest_qpn=0x%x rq_psn=0x%x\n"
+          "  is_global=%d sgid_index=%d(gid_tbl_len=%d) hop_limit=%d tclass=%d sl=%d dlid=0x%x\n"
+          "  max_dest_rd_atomic=%d min_rnr_timer=%d\n"
+          "  sgid=%s\n  dgid=%s\n",
+          ibv.get_device_name(context->device), port,
+          portinfo.link_layer == IBV_LINK_LAYER_ETHERNET ? "ETH" : "IB",
+          qp_idx, qps[qp_idx]->qp_num,
+          attr_mask, attr->path_mtu, portinfo.active_mtu, portinfo.max_mtu,
+          attr->dest_qp_num, attr->rq_psn,
+          attr->ah_attr.is_global, attr->ah_attr.grh.sgid_index, portinfo.gid_tbl_len,
+          attr->ah_attr.grh.hop_limit, attr->ah_attr.grh.traffic_class,
+          attr->ah_attr.sl, attr->ah_attr.dlid,
+          attr->max_dest_rd_atomic, attr->min_rnr_timer,
+          sgid, dgid);
 }
 
 void GDABackend::modify_qps_rtr_to_rts() {
@@ -1228,10 +1398,17 @@ void GDABackend::modify_qps_rtr_to_rts() {
             | IBV_QP_RNR_RETRY;
 
   for (int i = 0; i < qps.size(); i++) {
+    if (!qp_needs_connect(i)) {
+      continue;
+    }
     attr.sq_psn = dest_info[i].psn;
 
     if (gda_provider == GDAProvider::BNXT) {
       err = bnxt_re_dv.modify_qp(qps[i], &attr, attr_mask, 0, 0);
+#if defined(GDA_XSC)
+    } else if (gda_provider == GDAProvider::XSC) {
+      err = xscdv.devx_modify_qp(qps[i], &attr, attr_mask);
+#endif
     } else {
       err = ibv.modify_qp(qps[i], &attr, attr_mask);
     }
@@ -1257,10 +1434,21 @@ void GDABackend::create_queues() {
   bnxt_scqs.resize(resize_length);
   bnxt_rcqs.resize(resize_length);
   bnxt_qps.resize(resize_length);
+#if defined(GDA_XSC)
+  xsc_scqs.resize(resize_length);
+  xsc_rcqs.resize(resize_length);
+  xsc_qps.resize(resize_length);
+#endif
 
   if (gda_provider == GDAProvider::BNXT) {
     bnxt_create_cqs(ncqes);
     bnxt_create_qps(envvar::sq_size);
+#if defined(GDA_XSC)
+  } else if (gda_provider == GDAProvider::XSC) {
+    xsc_map_doorbells();
+    xsc_create_cqs(ncqes);
+    xsc_create_qps(envvar::sq_size);
+#endif
   } else {
     create_cqs(ncqes);
     create_qps(envvar::sq_size);
@@ -1313,6 +1501,11 @@ void GDABackend::alternate_qp_ports() {
           std::swap(bnxt_scqs[cur_qp_idx], bnxt_scqs[new_qp_idx]);
           std::swap(bnxt_rcqs[cur_qp_idx], bnxt_rcqs[new_qp_idx]);
           std::swap(bnxt_qps[cur_qp_idx],  bnxt_qps[new_qp_idx]);
+#if defined(GDA_XSC)
+          std::swap(xsc_scqs[cur_qp_idx],  xsc_scqs[new_qp_idx]);
+          std::swap(xsc_rcqs[cur_qp_idx],  xsc_rcqs[new_qp_idx]);
+          std::swap(xsc_qps[cur_qp_idx],   xsc_qps[new_qp_idx]);
+#endif
         }
       }
     }
@@ -1404,6 +1597,11 @@ void GDABackend::initialize_gpu_qp(QueuePair* gpu_qp, int conn_num) {
     shca_initialize_gpu_qp(gpu_qp, conn_num);
     break;
 #endif
+#if defined(GDA_XSC)
+  case GDAProvider::XSC:
+    xsc_initialize_gpu_qp(gpu_qp, conn_num);
+    break;
+#endif
   default:
     assert(false /* GDAProvider initialize_gpu_qp */);
   }
@@ -1456,17 +1654,34 @@ void GDABackend::select_gid_index() {
 
   int gid_tbl_len         = portinfo.gid_tbl_len;
 
+  /* 用户显式指定时直接使用，不依赖 ibv_query_gid_table（部分 provider 未实现） */
+  const char* userGid = std::getenv("ROCSHMEM_IB_GID_INDEX");
+  if (userGid) {
+    gid_index = atoi(userGid);
+    err = ibv.query_gid(context, port, gid_index, &gid);
+    CHECK_ZERO(err, "ibv_query_gid (ROCSHMEM_IB_GID_INDEX)");
+    return;
+  }
+
   gid_entries = (struct ibv_gid_entry*) calloc(gid_tbl_len, sizeof(struct ibv_gid_entry));
 
   gid_tbl_entries = ibv.query_gid_table(context, gid_entries, gid_tbl_len, 0);
   if (gid_tbl_entries < 0) {
-    fprintf(stderr, "[Warning] ibv_query_gid_table failed. No available GIDs\n");
+    /* 退化为逐项 ibv_query_gid，GID 类型从 sysfs 读取 */
+    fprintf(stderr, "[Warning] ibv_query_gid_table failed (%zd), falling back to ibv_query_gid + sysfs\n",
+            gid_tbl_entries);
     free(gid_entries);
+    select_gid_index_fallback();
     return;
   }
 
   for (int i = 0; i < gid_tbl_entries; i++) {
     gid_type = gid_entries[i].gid_type;
+
+    /* gid table 包含所有端口的条目，只看当前端口 */
+    if (gid_entries[i].port_num != port) {
+      continue;
+    }
 
     /* rocSHMEM does not use GIDs for IB mode */
     if (gid_type == IBV_GID_TYPE_IB) {
@@ -1475,7 +1690,7 @@ void GDABackend::select_gid_index() {
 
     current_gid = gid_entries[i].gid;
 
-    err = ibv.query_gid(context, port, i, &current_gid);
+    err = ibv.query_gid(context, port, gid_entries[i].gid_index, &current_gid);
     CHECK_ZERO(err, "ibv_query_gid");
 
     /* We don't want local GIDs */
@@ -1485,13 +1700,13 @@ void GDABackend::select_gid_index() {
 
     /* Initialize using first available GID */
     if (selected_gid_index == -1) {
-      selected_gid_index = i;
+      selected_gid_index = gid_entries[i].gid_index;
       selected_gid_type  = gid_type;
       selected_gid       = current_gid;
     }
     /* Choose RoCEv2 over RoCEv1 */
     else  if (gid_type > selected_gid_type) {
-      selected_gid_index = i;
+      selected_gid_index = gid_entries[i].gid_index;
       selected_gid_type  = gid_type;
       selected_gid       = current_gid;
     }
@@ -1499,13 +1714,71 @@ void GDABackend::select_gid_index() {
 
   gid_index = selected_gid_index;
   gid       = selected_gid;
-  const char* userGid = std::getenv("ROCSHMEM_IB_GID_INDEX");
-  if (userGid) {
-      gid_index = atoi(userGid);
-      ibv.query_gid(context, port, gid_index, &gid);
+
+  if (portinfo.link_layer == IBV_LINK_LAYER_ETHERNET && gid_index < 0) {
+    fprintf(stderr, "[Error] no usable RoCE GID on %s port %d (only link-local/empty), "
+            "check interface IP or set ROCSHMEM_IB_GID_INDEX\n",
+            ibv.get_device_name(context->device), port);
   }
 
   free(gid_entries);
+}
+
+/*
+ * ibv_query_gid_table 不可用时的选择逻辑：逐项 ibv_query_gid，跳过全零和 link-local，
+ * 类型从 /sys/class/infiniband/<dev>/ports/<port>/gid_attrs/types/<idx> 读取，优先 RoCE v2。
+ */
+void GDABackend::select_gid_index_fallback() {
+  const uint8_t local_gid_prefix[2] = {0xFE, 0x80};
+  const uint8_t zero_gid[16]        = {0};
+  const char *dev_name              = ibv.get_device_name(context->device);
+  int selected_gid_index            = -1;
+  int selected_is_v2                = -1;
+  union ibv_gid current_gid;
+  union ibv_gid selected_gid;
+
+  memset(&selected_gid, 0, sizeof(selected_gid));
+
+  for (int i = 0; i < portinfo.gid_tbl_len; i++) {
+    if (ibv.query_gid(context, port, i, &current_gid) != 0) {
+      continue;
+    }
+    if (memcmp(current_gid.raw, zero_gid, 16) == 0 ||
+        memcmp(current_gid.raw, local_gid_prefix, 2) == 0) {
+      continue;
+    }
+
+    /* 读不到类型时当作 v1 处理，只要有可用 GID 就不会选不出来 */
+    int is_v2 = 0;
+    char path[256];
+    snprintf(path, sizeof(path), "/sys/class/infiniband/%s/ports/%d/gid_attrs/types/%d",
+             dev_name, port, i);
+    FILE *fp = fopen(path, "r");
+    if (fp) {
+      char type[32] = {0};
+      if (fgets(type, sizeof(type), fp) && strstr(type, "v2")) {
+        is_v2 = 1;
+      }
+      fclose(fp);
+    }
+
+    if (is_v2 > selected_is_v2) {
+      selected_gid_index = i;
+      selected_is_v2     = is_v2;
+      selected_gid       = current_gid;
+    }
+  }
+
+  gid_index = selected_gid_index;
+  gid       = selected_gid;
+
+  if (gid_index < 0) {
+    fprintf(stderr, "[Error] no usable RoCE GID on %s port %d, set ROCSHMEM_IB_GID_INDEX\n",
+            dev_name, port);
+  } else {
+    fprintf(stderr, "[Info] %s port %d selected gid_index=%d (%s)\n",
+            dev_name, port, gid_index, selected_is_v2 ? "RoCE v2" : "RoCE v1/unknown");
+  }
 }
 
 int GDABackend::ibv_mtu_to_int(enum ibv_mtu mtu) {

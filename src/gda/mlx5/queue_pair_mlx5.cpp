@@ -233,10 +233,14 @@ __device__ void QueuePair::mlx5_post_wqe_rma(int32_t size, uintptr_t laddr,
 
   __atomic_signal_fence(__ATOMIC_SEQ_CST);
 
-  __hip_atomic_store(reinterpret_cast<uint32_t*>(gpuHdpReg), (uint32_t)0x1, __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
-
-  // 4. Leader rings doorbell for the wave
+  // 4. Leader flushes HDP and rings doorbell for the wave.
+  //    gpuHdpReg 在 ROCSHMEM_DISABLE_HDP_FLUSH=1 或属性查询失败时为 nullptr，
+  //    需判空；该寄存器每个 QP 刷新一次即可，放进 leader 分支避免
+  //    wave 内 64 条 lane 对同一 MMIO 地址重复写。
   if (is_leader) {
+    if (gpuHdpReg != nullptr) {
+      __hip_atomic_store(reinterpret_cast<uint32_t*>(gpuHdpReg), (uint32_t)0x1, __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
     mlx5_ring_doorbell(wave_sq_counter, num_wqes);
   }
 }
@@ -269,7 +273,7 @@ __device__ __forceinline__ void QueuePair::mlx5_build_amo_wqe(
   SegmentBuilder_MLX5 seg_build(my_sq_index, sq_buf);
   seg_build.update_ctrl_seg(my_sq_counter, opcode, 0, qp_num,
                             MLX5_WQE_CTRL_CQ_UPDATE, 4, 0, 0);
-  seg_build.update_raddr_seg(raddr, rkey_hdp);
+  seg_build.update_raddr_seg(raddr, rkey);
   seg_build.update_atomic_seg(atomic_data, atomic_cmp);
 
   if (fetching) {

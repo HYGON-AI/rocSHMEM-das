@@ -24,6 +24,10 @@
 
 #include "ipc_policy.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+#include <numeric>
+
 #include "rocshmem/rocshmem_config.h"  // NOLINT(build/include_subdir)
 #include "backend_bc.hpp"
 #include "context_incl.hpp"
@@ -32,8 +36,83 @@
 
 namespace rocshmem {
 
+namespace {
+
+int getMnvlPesPerSupernode() {
+  const int num_pes = envvar::ipc_mnvl_npes;
+  if (num_pes != 4 && num_pes != 16 && num_pes != 32 && num_pes != 40) {
+    fprintf(stderr,
+            "ROCSHMEM_IPC_MNVL_NPES must be one of 4, 16, 32, or 40 (got %d)\n",
+            num_pes);
+    abort();
+  }
+  return num_pes;
+}
+
+std::vector<int> getMnvlRanks(int my_pe, int num_pes) {
+  const int mnvl_npes = getMnvlPesPerSupernode();
+  const int first_pe = (my_pe / mnvl_npes) * mnvl_npes;
+  const int last_pe = std::min(first_pe + mnvl_npes, num_pes);
+  std::vector<int> ranks(last_pe - first_pe);
+  std::iota(ranks.begin(), ranks.end(), first_pe);
+  return ranks;
+}
+
+}  // namespace
+
 __host__ void IpcOnImpl::ipcHostInit(int my_pe, const HEAP_BASES_T &heap_bases,
-                                     MPI_Comm thread_comm) {
+                                     MPI_Comm thread_comm, size_t heap_size) {
+  mnvl_enabled = envvar::ipc_mnvl == 1;
+  if (mnvl_enabled) {
+    int num_pes = 0;
+    mpilib_ftable_.Comm_size(thread_comm, &num_pes);
+    auto mnvl_ranks = getMnvlRanks(my_pe, num_pes);
+    shm_size = mnvl_ranks.size();
+    shm_rank = my_pe - mnvl_ranks.front();
+
+    MPI_Comm mnvl_comm;
+    mpilib_ftable_.Comm_split(thread_comm, mnvl_ranks.front(), my_pe, &mnvl_comm);
+
+    MemHandle *vec_ipc_handle = new MemHandle[shm_size];
+
+    char *base_heap = heap_bases[my_pe];
+    assert(heap_size);
+    CHECK_HIP(p2pExportInterNodeBuffer(base_heap, heap_size,
+                                        &vec_ipc_handle[shm_rank].inner.hsa_mem_fabric_handle));
+    vec_ipc_handle[shm_rank].size = heap_size;
+
+    size_t ipc_handle_size = sizeof(MemHandle);
+    mpilib_ftable_.Allgather(MPI_IN_PLACE, ipc_handle_size, MPI_CHAR,
+                             vec_ipc_handle, ipc_handle_size, MPI_CHAR, mnvl_comm);
+    mpilib_ftable_.Comm_free(&mnvl_comm);
+
+    char **ipc_base;
+    CHECK_HIP(hipMalloc(reinterpret_cast<void **>(&ipc_base),
+                        shm_size * sizeof(char **)));
+
+    int hip_dev_id;
+    CHECK_HIP(hipGetDevice(&hip_dev_id));
+
+    for (int i = 0; i < shm_size; i++) {
+      if (i != shm_rank) {
+        void **ipc_base_uncast = reinterpret_cast<void **>(&ipc_base[i]);
+        CHECK_HIP(p2pImportInterNodeBuffer(&vec_ipc_handle[i].inner.hsa_mem_fabric_handle,
+                                            hip_dev_id, ipc_base_uncast));
+      } else {
+        ipc_base[i] = base_heap;
+      }
+    }
+
+    ipc_bases = ipc_base;
+    delete[] vec_ipc_handle;
+
+    CHECK_HIP(hipMalloc(reinterpret_cast<void**>(&pes_with_ipc_avail), shm_size * sizeof(int)));
+    for (int i = 0; i < shm_size; i++) {
+      pes_with_ipc_avail[i] = mnvl_ranks[i];
+    }
+    return;
+  }
+
   /*
    * Create an MPI communicator that deals only with local processes.
    */
@@ -132,8 +211,68 @@ __host__ void IpcOnImpl::ipcHostInit(int my_pe, const HEAP_BASES_T &heap_bases,
   }
 }
 
-__host__ void IpcOnImpl::ipcHostInit(int my_pe, const HEAP_BASES_T &heap_bases, const HEAP_BASES_T &heap_bases_hdp,
-                                     TcpBootstrap *bootstr) {
+__host__ void IpcOnImpl::ipcHostInit(int my_pe, const HEAP_BASES_T &heap_bases,
+                                     const HEAP_BASES_T &heap_bases_hdp,
+                                     TcpBootstrap *bootstr, size_t heap_size) {
+  mnvl_enabled = envvar::ipc_mnvl == 1;
+  if (mnvl_enabled) {
+    auto mnvl_ranks = getMnvlRanks(my_pe, bootstr->getNranks());
+    shm_size = mnvl_ranks.size();
+    shm_rank = my_pe - mnvl_ranks.front();
+
+    MemHandle *vec_ipc_handle = new MemHandle[shm_size];
+    MemHandle *vec_ipc_handle_hdp = new MemHandle[shm_size];
+
+    char *base_heap = heap_bases[my_pe];
+    char *base_heap_hdp = heap_bases_hdp[my_pe];
+    assert(heap_size);
+
+    CHECK_HIP(p2pExportInterNodeBuffer(base_heap, heap_size,
+                                        &vec_ipc_handle[shm_rank].inner.hsa_mem_fabric_handle));
+    vec_ipc_handle[shm_rank].size = heap_size;
+    CHECK_HIP(p2pExportInterNodeBuffer(base_heap_hdp, heap_size,
+                                        &vec_ipc_handle_hdp[shm_rank].inner.hsa_mem_fabric_handle));
+    vec_ipc_handle_hdp[shm_rank].size = heap_size;
+
+    size_t ipc_handle_size = sizeof(MemHandle);
+    bootstr->groupAllGather(vec_ipc_handle, ipc_handle_size, mnvl_ranks);
+    bootstr->groupAllGather(vec_ipc_handle_hdp, ipc_handle_size, mnvl_ranks);
+
+    char **ipc_base;
+    CHECK_HIP(hipMalloc(reinterpret_cast<void **>(&ipc_base),
+                        shm_size * sizeof(char **)));
+    char **ipc_base_hdp;
+    CHECK_HIP(hipMalloc(reinterpret_cast<void **>(&ipc_base_hdp),
+                        shm_size * sizeof(char **)));
+
+    int hip_dev_id;
+    CHECK_HIP(hipGetDevice(&hip_dev_id));
+
+    for (int i = 0; i < shm_size; i++) {
+      if (i != shm_rank) {
+        void **ipc_base_uncast = reinterpret_cast<void **>(&ipc_base[i]);
+        CHECK_HIP(p2pImportInterNodeBuffer(&vec_ipc_handle[i].inner.hsa_mem_fabric_handle,
+                                            hip_dev_id, ipc_base_uncast));
+        void **ipc_base_uncast_hdp = reinterpret_cast<void **>(&ipc_base_hdp[i]);
+        CHECK_HIP(p2pImportInterNodeBuffer(&vec_ipc_handle_hdp[i].inner.hsa_mem_fabric_handle,
+                                            hip_dev_id, ipc_base_uncast_hdp));
+      } else {
+        ipc_base[i] = base_heap;
+        ipc_base_hdp[i] = base_heap_hdp;
+      }
+    }
+
+    ipc_bases = ipc_base;
+    ipc_bases_hdp = ipc_base_hdp;
+    delete[] vec_ipc_handle;
+    delete[] vec_ipc_handle_hdp;
+
+    CHECK_HIP(hipMalloc(reinterpret_cast<void**>(&pes_with_ipc_avail), shm_size * sizeof(int)));
+    for (int i = 0; i < shm_size; i++) {
+      pes_with_ipc_avail[i] = mnvl_ranks[i];
+    }
+    return;
+  }
   shm_size = bootstr->getNranksPerNode();
   auto shm_ranks = bootstr->getLocalRanks();
   shm_rank = std::find(shm_ranks.begin(), shm_ranks.end(), my_pe) - shm_ranks.begin();
@@ -223,12 +362,20 @@ __host__ void IpcOnImpl::ipcHostInit(int my_pe, const HEAP_BASES_T &heap_bases, 
 __host__ void IpcOnImpl::ipcHostStop() {
   for (int i = 0; i < shm_size; i++) {
     if (i != shm_rank) {
-      CHECK_HIP(hipIpcCloseMemHandle(ipc_bases[i]));
-      CHECK_HIP(hipIpcCloseMemHandle(ipc_bases_hdp[i]));
+      if (mnvl_enabled) {
+        CHECK_HIP(p2pFreeInterNodeBuffer(ipc_bases[i]));
+        if (ipc_bases_hdp != nullptr)
+          CHECK_HIP(p2pFreeInterNodeBuffer(ipc_bases_hdp[i]));
+      } else {
+        CHECK_HIP(hipIpcCloseMemHandle(ipc_bases[i]));
+        if (ipc_bases_hdp != nullptr)
+          CHECK_HIP(hipIpcCloseMemHandle(ipc_bases_hdp[i]));
+      }
     }
   }
   CHECK_HIP(hipFree(ipc_bases));
-  CHECK_HIP(hipFree(ipc_bases_hdp));
+  if (ipc_bases_hdp != nullptr)
+    CHECK_HIP(hipFree(ipc_bases_hdp));
 
   if (nullptr != pes_with_ipc_avail) {
     CHECK_HIP(hipFree(pes_with_ipc_avail));

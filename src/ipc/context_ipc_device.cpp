@@ -317,6 +317,9 @@ __device__ uint64_t IPCContext::get_p2p_ptr(void *dest, int rank, int dst_rank){
 }
 
 __device__ uint64_t IPCContext::get_p2p_ptr_hdp(void *dest, int rank, int dst_rank){
+  if (ipcImpl_.ipc_bases_hdp == nullptr)
+    return get_p2p_ptr(dest, rank, dst_rank);
+
   if (rank == dst_rank)
     return reinterpret_cast<uint64_t>(dest);
 

@@ -43,6 +43,9 @@
 #if defined(GDA_SHCA)
 #include "gda/shca/provider_gda_shca.hpp"
 #endif
+#if defined(GDA_XSC)
+#include "gda/xsc/provider_gda_xsc.hpp"
+#endif
 
 namespace rocshmem {
 
@@ -56,20 +59,24 @@ enum GDAProvider {
   IONIC,
   BNXT,
   MLX5,
-  SHCA
+  SHCA,
+  XSC
 };
 
 inline constexpr uint32_t GDA_IONIC_VENDOR_ID = 0x1DD8;
 inline constexpr uint32_t GDA_MLX5_VENDOR_ID  = 0x02c9; //PCI-ID is 15b3
 inline constexpr uint32_t GDA_BNXT_VENDOR_ID  = 0x14E4;
 inline constexpr uint32_t GDA_SHCA_VENDOR_ID  = 0x1cb8;
+/* xscale 设备按 ibv 设备名匹配，不依赖 vendor_id */
+inline constexpr const char *GDA_XSC_DEVICE_NAME_PREFIX = "xscale";
 
 class GDABackend : public Backend {
  private:
   typedef struct dest_info {
+#if defined(U16_LID)
     int lid;
-#if defined(GDA_SHCA)
-    u17 shca_lid;
+#else
+    u17 lid;
 #endif
     int qpn;
     int psn;
@@ -87,6 +94,14 @@ class GDABackend : public Backend {
   union ibv_gid gid;
   int port = 1;
   int gid_index = 0;
+
+  /*
+   * ROCSHMEM_GDA_RAIL_ONLY=1（多轨隔离组网，网卡 i 只和对端网卡 i 互通）：
+   * 只对「本地编号相同」的 PE（自己 + 其他节点的同号 PE）建链，其余 QP 停在 INIT。
+   * 机内其他 PE 走 IPC，跨机跨轨 PE 不可达。rail_local_size 为每节点 PE 数（IPC 域大小）。
+   */
+  bool rail_only_active = false;
+  int rail_local_size = 1;
 
   uint32_t *heap_rkey = nullptr;
   struct ibv_mr *heap_mr = nullptr;
@@ -111,6 +126,17 @@ class GDABackend : public Backend {
   /* GDA_IONIC & GDA_MLX5 START */
   struct ibv_pd *pd_parent = nullptr;
   /* GDA_IONIC & GDA_MLX5 END */
+
+#if defined(GDA_XSC)
+  /* GDA_XSC START */
+  std::vector<struct xsc_host_cq> xsc_scqs;
+  std::vector<struct xsc_host_cq> xsc_rcqs;
+  std::vector<struct xsc_host_qp> xsc_qps;
+  struct xscdv_devx_uar *xsc_uar = nullptr;
+  uint32_t *xsc_sq_db_gpu = nullptr;  // 所有 QP 共享的 SQ doorbell（GPU 可见映射）
+  uint32_t *xsc_cq_db_gpu = nullptr;  // 所有 CQ 共享的 CQ doorbell（GPU 可见映射）
+  /* GDA_XSC END */
+#endif
 
   /* GDA_IONIC START */
   struct ibv_pd *pd_uxdma[2];
@@ -144,6 +170,13 @@ class GDABackend : public Backend {
 
  public:
   friend GDAContext;
+
+  /**
+   * @brief 当前选中的 provider 是否支持 RDMA atomic（FetchAdd/CAS）。
+   * XSC（MS200s）不支持：atomic add/set 被退化为 RDMA WRITE（写值），
+   * 上层需要把「发增量」改为「发累计值」。provider 在运行时选定，同一份二进制可编入多个 provider。
+   */
+  bool has_rdma_atomic() const { return gda_provider != GDAProvider::XSC; }
 
   /**
    * @copydoc Backend::Backend(unsigned)
@@ -364,6 +397,14 @@ class GDABackend : public Backend {
 #if defined(GDA_SHCA)
   void shca_initialize_gpu_qp(QueuePair* qp, int conn_num);
 #endif
+#if defined(GDA_XSC)
+  void xsc_initialize_gpu_qp(QueuePair* qp, int conn_num);
+  void xsc_create_cqs(int ncqes);
+  void xsc_create_qps(int sq_length);
+  void xsc_map_doorbells();
+  void xsc_cleanup_queues();
+  void xsc_dump_create_fail(const char *what, int idx, int depth);
+#endif
 
   /**
    * @brief Setup InfiniBand Resources
@@ -399,6 +440,10 @@ class GDABackend : public Backend {
    * @brief Selects the best GID index
    */
   void select_gid_index();
+
+  void select_gid_index_fallback();
+
+  void dump_rtr_attr(int qp_idx, struct ibv_qp_attr *attr, int attr_mask);
 
   /**
    * @brief Create all CQs and QPs
@@ -441,6 +486,16 @@ class GDABackend : public Backend {
    * @brief Modify all QPs from RTR to RTs state
    */
   void modify_qps_rtr_to_rts();
+
+  /**
+   * @brief 解析 ROCSHMEM_GDA_RAIL_ONLY 并校验拓扑（需在 setup_ipc 之后调用）
+   */
+  void setup_rail_only();
+
+  /**
+   * @brief qps[qp_idx] 是否需要建链（rail_only 关闭时恒为 true）
+   */
+  bool qp_needs_connect(int qp_idx) const;
 
   /**
    * @brief Converts an ibv_mtu to an integer
@@ -602,6 +657,12 @@ class GDABackend : public Backend {
   void *shcadv_handle_{nullptr};
   int shca_dv_dl_init();
   static void* shca_dv_dlopen();
+#endif
+#if defined(GDA_XSC)
+  xscdv_funcs_t xscdv;
+  void *xscdv_handle_{nullptr};
+  int xsc_dv_dl_init();
+  static void* xsc_dv_dlopen();
 #endif
   /**
    * @brief structures holding the function pointers to the direct verbs functionality

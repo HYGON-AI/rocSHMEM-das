@@ -175,8 +175,23 @@ class SingleHeap {
   /**
    * @brief Heap memory object
    */
-  HEAP_T heap_mem_{envvar::heap_size};
-  HEAP_T_HDP heap_mem_hdp_{envvar::heap_size};
+  /**
+   * @brief Heap size actually allocated
+   *
+   * MNVL exports the heap through HSA fabric handles, which require 2 MiB
+   * granularity, so the allocation (and the exported size) is rounded up.
+   */
+  static size_t heap_alloc_size() {
+    size_t size = envvar::heap_size;
+    if (envvar::ipc_mnvl == 1) {
+      constexpr size_t kMnvlAlignment = 2 * 1024 * 1024;
+      size = (size + kMnvlAlignment - 1) & ~(kMnvlAlignment - 1);
+    }
+    return size;
+  }
+
+  HEAP_T heap_mem_{heap_alloc_size()};
+  HEAP_T_HDP heap_mem_hdp_{heap_alloc_size()};
 
   /**
    * @brief Allocation strategy object
