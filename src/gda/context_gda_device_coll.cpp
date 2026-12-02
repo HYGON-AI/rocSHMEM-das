@@ -669,7 +669,7 @@ __device__ void GDAContext::fcollectmem_linear_wg(rocshmem_team_t team, void *ds
   // Have each PE put their designated data to the other PEs
   for (int j = 0; j < pe_size; j++) {
     int dest_pe = team_obj->get_pe_in_world(j);
-    internal_putmem_nbi_wg(reinterpret_cast<char *>(dst) + my_pe_in_team * nelems, src,
+    internal_putmem_nbi_wg(reinterpret_cast<char *>(dst) + static_cast<size_t>(my_pe_in_team) * nelems, src,
       nelems, dest_pe, dest_pe, wf_info);
   }
 

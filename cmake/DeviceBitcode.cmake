@@ -164,6 +164,7 @@ if(USE_GDA)
     ${CMAKE_CURRENT_SOURCE_DIR}/src/gda/context_gda_device.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/gda/context_gda_device_coll.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/gda/collectives/broadcast_device.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/gda/collectives/fcollect_device.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/gda/backend_gda.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/gda/queue_pair.cpp
   )
@@ -227,13 +228,18 @@ foreach(gpu_arch ${BITCODE_GPU_ARCHS})
   foreach(src_file ${BITCODE_SOURCES})
     get_filename_component(src_name ${src_file} NAME_WE)
     set(bc_file ${CMAKE_CURRENT_BINARY_DIR}/bitcode/${gpu_arch}/${src_name}.bc)
+    set(dep_file ${bc_file}.d)
     list(APPEND BITCODE_OBJECTS_${gpu_arch} ${bc_file})
 
     add_custom_command(
       OUTPUT ${bc_file}
       COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/bitcode/${gpu_arch}
-      COMMAND ${LLVM_CLANG} ${_COMPILE_FLAGS} -c ${src_file} -o ${bc_file}
-      DEPENDS ${src_file}
+      COMMAND ${LLVM_CLANG} ${_COMPILE_FLAGS} -MMD -MF ${dep_file}
+              -MT ${bc_file} -c ${src_file} -o ${bc_file}
+      # Refresh pre-depfile objects on a team-layout upgrade as well.
+      DEPENDS ${src_file} ${CMAKE_CURRENT_SOURCE_DIR}/src/gda/gda_team.hpp
+      DEPFILE ${dep_file}
+      BYPRODUCTS ${dep_file}
       COMMENT "Compiling ${src_name} to bitcode for ${gpu_arch}"
       VERBATIM
     )

@@ -153,6 +153,16 @@ class ActiveWFInfo {
 class QueuePair {
  public:
   friend GDABackend;
+#if defined(GDA_MLX5)
+  // FC-only, leader-only nonblocking operations; existing callers unchanged.
+  __device__ bool fcollect_try_put(void *dest, const void *source, size_t bytes, uint64_t *ticket);
+  __device__ bool fcollect_try_ready(long *dest, uint64_t *ticket);
+  __device__ bool fcollect_test(uint64_t ticket);
+ private:
+  __device__ uint64_t fcollect_completed_locked();
+ public:
+#endif
+
 
   /**
    * @brief Constructor.
@@ -493,7 +503,7 @@ class QueuePair {
 
   __device__ void mlx5_post_wqe_rma_dp_single_lane(int32_t size, uintptr_t laddr,
       uintptr_t raddr, uint8_t opcode);
-  
+
   __device__ void mlx5_post_wqe_amo_dp_single_lane(int32_t size, uintptr_t raddr, uint8_t opcode,
       int64_t atomic_data, int64_t atomic_cmp, bool fetch);
 

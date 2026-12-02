@@ -23,6 +23,7 @@
  *****************************************************************************/
 
 #include "gda_team.hpp"
+#include "collectives/fcollect_internal.hpp"
 
 #include "constants.hpp"
 #include "backend_type.hpp"
@@ -58,6 +59,8 @@ GDATeam::GDATeam(Backend *backend, const TeamInfo& team_info_parent,
   CHECK_HIP(hipMemset(bcast_ready, 0, sizeof(long) * ROCSHMEM_BARRIER_SYNC_SIZE));
   const size_t fcollect_bank_offset =
       static_cast<size_t>(pool_index) * 2 * ROCSHMEM_BARRIER_SYNC_SIZE;
+  CHECK_HIP(hipMalloc(reinterpret_cast<void **>(&fcollect_progress), sizeof(FcollectProgress)));
+  CHECK_HIP(hipMemset(&fcollect_progress->send_credits, 0, sizeof(FcollectSendCredits)));
   fcollect_ready = b->fcollect_ready_pool + fcollect_bank_offset;
   fcollect_pSync = b->fcollect_pSync_pool + fcollect_bank_offset;
   fcollect_control = b->fcollect_control_pool + static_cast<size_t>(pool_index) * 8;
@@ -73,6 +76,10 @@ GDATeam::GDATeam(Backend *backend, const TeamInfo& team_info_parent,
   pWrk = reinterpret_cast<char *>(b->pWrk_pool) + ROCSHMEM_REDUCE_MIN_WRKDATA_SIZE * sizeof(double) * pool_index;
 }
 
-GDATeam::~GDATeam() {}
+GDATeam::~GDATeam() {
+#if defined(USE_DAS)
+  if (fcollect_progress) CHECK_HIP(hipFree(fcollect_progress));
+#endif
+}
 
 }  // namespace rocshmem

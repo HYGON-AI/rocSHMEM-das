@@ -28,6 +28,7 @@
 #include "team.hpp"
 
 namespace rocshmem {
+struct FcollectProgress;
 
 class GDATeam : public Team {
  public:
@@ -73,6 +74,7 @@ class GDATeam : public Team {
   long *fcollect_control{nullptr};
   uint64_t fcollect_sequence_number = 0;
   uint64_t fcollect_ready_base[2] = {0, 0};
+  FcollectProgress *fcollect_progress{nullptr};
 #endif
 };
 
