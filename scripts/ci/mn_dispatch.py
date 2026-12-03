@@ -33,6 +33,9 @@ NODE_SELECTOR = json.loads(os.environ.get("MN_NODE_SELECTOR") or
                            '{"ci.hygon.cn/hcu-model": "bw1100", "ci.hygon.cn/hcu-health": "ok"}')
 HCU_RESOURCE = os.environ.get("MN_HCU_RESOURCE", "hygon.com/hcu")
 RDMA_RESOURCE = os.environ.get("MN_RDMA_RESOURCE", "rdma/hca_shared_devices_a")
+# 可选：把 worker 限定在指定节点（逗号分隔的主机名，如 github-nmz1,github-nmz2）。
+# 为空表示不限制，仅按 NODE_SELECTOR + 跨节点反亲和调度。
+ALLOWED_NODES = [n.strip() for n in (os.environ.get("MN_ALLOWED_NODES") or "").split(",") if n.strip()]
 # worker pod 规格：容器内 /dev/shm 是 memory-backed，会算进内存上限，所以两者一起看
 W_CPU_REQ = os.environ.get("MN_WORKER_CPU_REQ", "64")
 W_CPU_LIM = os.environ.get("MN_WORKER_CPU_LIM", "128")
@@ -97,12 +100,23 @@ def task(i):
                 "restartPolicy": "Never",
                 "nodeSelector": NODE_SELECTOR,
                 "tolerations": [{"operator": "Exists"}],
-                "affinity": {"podAntiAffinity": {
-                    "requiredDuringSchedulingIgnoredDuringExecution": [{
-                        "labelSelector": {"matchLabels": {"app": NAME}},
-                        "topologyKey": "kubernetes.io/hostname",
-                    }],
-                }},
+                "affinity": {
+                    # 每个 rank 独占一台节点
+                    "podAntiAffinity": {
+                        "requiredDuringSchedulingIgnoredDuringExecution": [{
+                            "labelSelector": {"matchLabels": {"app": NAME}},
+                            "topologyKey": "kubernetes.io/hostname",
+                        }],
+                    },
+                    # 可选：限定在指定节点集合内（MN_ALLOWED_NODES）
+                    **({"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
+                        "nodeSelectorTerms": [{"matchExpressions": [{
+                            "key": "kubernetes.io/hostname",
+                            "operator": "In",
+                            "values": ALLOWED_NODES,
+                        }]}],
+                    }}} if ALLOWED_NODES else {}),
+                },
                 "containers": [{
                     "name": "c",
                     "image": IMAGE,
