@@ -45,6 +45,27 @@ namespace rocshmem {
 #define LIKELY(X)   __builtin_expect(X, 1)
 #define UNLIKELY(X) __builtin_expect(X, 0)
 
+/**
+ * Round an element capacity down so its byte size is a multiple of AlignBytes.
+ * Returns zero if no aligned chunk fits. Does not align the buffer address.
+ */
+template <typename T, size_t AlignBytes = 16>
+__host__ __device__ constexpr size_t aligned_chunk_size(size_t capacity) {
+  static_assert(AlignBytes > 0 && (AlignBytes & (AlignBytes - 1)) == 0,
+                "Alignment must be a power of two");
+  constexpr size_t element_multiple = []() constexpr {
+    size_t a = AlignBytes;
+    size_t b = sizeof(T);
+    while (b != 0) {
+      const size_t remainder = a % b;
+      a = b;
+      b = remainder;
+    }
+    return AlignBytes / a;
+  }();
+  return capacity / element_multiple * element_multiple;
+}
+
 /** Split [0, total) into contiguous, balanced ranges across workgroups. */
 __device__ inline void split_wg_range(size_t total, int wg_id, int wg_count,
                                       size_t *offset, size_t *count) {
