@@ -2076,9 +2076,23 @@ void GDABackend::setup_gpu_qps() {
   symm_count_host_ = 0;
 #endif
 
+  uint32_t* gpu_hdp_reg = nullptr;
+  if (!envvar::disable_hdp_flush) {
+    int device_id;
+    CHECK_HIP(hipGetDevice(&device_id));
+    const hipError_t status = hipDeviceGetAttribute(
+        reinterpret_cast<int*>(&gpu_hdp_reg), hipDeviceAttributeHdpMemFlushCntl, device_id);
+    if (status != hipSuccess) {
+      gpu_hdp_reg = nullptr;
+      LOG_ERROR("Failed to query HDP flush register for HIP device %d: %s. "
+                "Continuing without HDP flush.", device_id, hipGetErrorString(status));
+    }
+  }
+
   const auto &heap_bases = heap.get_heap_bases();
   for (size_t i = 0; i < qp_objs_count; i++) {
     new (&host_qps[i]) QueuePair(nic_for_qp(i).pd_orig, gda_provider);
+    host_qps[i].gpuHdpReg = gpu_hdp_reg;
     int qp_dest_pe = static_cast<int>(i % num_pes);
     /* Cache the peer heap base so the heap translation is load-free. */
     host_qps[i].remote_heap_base =
