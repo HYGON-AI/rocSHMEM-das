@@ -22,6 +22,7 @@
 #include "gda/collectives/alltoall_device.hpp"
 #include "gda/collectives/alltoallv_device.hpp"
 #include "gda/collectives/reduce_device.hpp"
+#include "gda/collectives/reduce_scatter_device.hpp"
 
 namespace rocshmem {
 
