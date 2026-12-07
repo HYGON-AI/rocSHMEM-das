@@ -265,7 +265,11 @@ __device__ int IPCContext::reduce_scatter_wg_das(rocshmem_team_t team, T *dest,
   const int block_size = get_flat_block_size();
   const int scratch_elems = static_cast<int>(ROCSHMEM_REDUCE_MIN_WRKDATA_SIZE * sizeof(double) / sizeof(T));
   const int scratch_slots = max(1, pe_size - 1);
-  const int chunk_size = max(1, scratch_elems / scratch_slots);
+  // Keep scratch slot strides and chunk offsets aligned for 16-byte copies.
+  const int slot_elems = max(1, scratch_elems / scratch_slots);
+  const int aligned_elems = static_cast<int>(aligned_chunk_size<T>(slot_elems));
+  // Fall back to the available capacity if no aligned chunk fits.
+  const int chunk_size = aligned_elems > 0 ? aligned_elems : slot_elems;
   const int wave_id = thread_id / WF_SIZE;
   const int num_waves = (block_size + WF_SIZE - 1) / WF_SIZE;
 
