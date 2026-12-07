@@ -40,6 +40,7 @@
 #include <hip/hip_version.h>
 #include <hsa/hsa_ext_amd.h>
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cerrno>
@@ -48,11 +49,6 @@
 #include <vector>
 #include <unistd.h>
 #include <sys/syscall.h>
-
-// 安全检查：确保宏已定义
-#ifndef HIP_VERSION_PATCH  
-    #error "HIP_VERSION_PATCH not defined! Check your HIP installation."
-#endif
 
 namespace rocshmem {
 
@@ -406,11 +402,8 @@ using HIPAllocatorCoarsegrained = HIPAllocator;
 class HIPAllocatorFinegrained : public HIPAllocator {
 public:
   HIPAllocatorFinegrained()
-      : HIPAllocator(
-            malloc_with_flags,  // 静态函数指针，可以被转换
-            hipFree,
-            get_malloc_flags()) {
-      type_ = AllocatorTypeFinegrained;
+      : HIPAllocator(malloc_with_flags, hipFree) {
+    type_ = AllocatorTypeFinegrained;
   }
 
 private:
@@ -439,36 +432,22 @@ private:
     return xdp_size > 0;
   }
 
-  static unsigned int get_malloc_flags() {
-  #if defined(HIP_VERSION_PATCH) && (HIP_VERSION_PATCH >= 25521)
-    if (is_xdp_enabled()) {
-      return hipDeviceMallocUncachedXdp;
-    } else {
-      return hipDeviceMallocFinegrained;
-    }
-  #else
-    return hipDeviceMallocFinegrained;
-  #endif 
-  }
-
-  // 静态函数替代 lambda
-  static hipError_t malloc_with_flags(void** ptr, size_t size, unsigned int /*flags*/) {
-    // 这里的 flags 参数被忽略，因为我们使用静态标志
-    unsigned int flags = get_malloc_flags();
-    hipError_t result = hipExtMallocWithFlags(ptr, size, flags);
-#if defined(HIP_VERSION_PATCH) && (HIP_VERSION_PATCH >= 25521)
-    // XDP 池不足时降级到普通细粒度内存，避免 CHECK_HIP -> LOG_ERROR_ABORT 直接 abort
-    if (flags == hipDeviceMallocUncachedXdp && result != hipSuccess) {
-      fprintf(stderr,
-              "[rocSHMEM] XDP alloc failed (%s, %zu bytes); fall back to "
-              "hipDeviceMallocFinegrained\n",
-              hipGetErrorString(result), size);
-      return hipExtMallocWithFlags(ptr, size, hipDeviceMallocFinegrained);
+  static hipError_t malloc_with_flags(void** ptr, size_t size) {
+#if HIP_VERSION >= 60325521
+    static const bool xdp_enabled = is_xdp_enabled();
+    if (xdp_enabled) {
+      const hipError_t result = hipExtMallocWithFlags(ptr, size, hipDeviceMallocUncachedXdp);
+      if (result == hipSuccess) {
+        return result;
+      }
+      fprintf(stderr, "[rocSHMEM] WARN: XDP allocation failed (%zu bytes, %s). "
+                      "Falling back to fine-grained memory.\n",
+              size, hipGetErrorString(result));
     }
 #endif
-    return result;
+    return hipExtMallocWithFlags(ptr, size, hipDeviceMallocFinegrained);
   }
-};  
+};
 
 #if defined HAVE_DEVICE_MALLOC_UNCACHED
 class HIPAllocatorUncached : public HIPAllocator {
