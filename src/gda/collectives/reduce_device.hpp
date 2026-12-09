@@ -20,6 +20,7 @@ struct ProxyReductionRange {
 
   __device__ static ProxyReductionRange Make(int nelems, int peers, bool scatter, int elem_offset, int elem_count) {
     const size_t element_count = elem_count < 0 ? nelems : elem_count;
+
     return {static_cast<size_t>(nelems), scatter ? static_cast<size_t>(peers) * nelems : nelems,
             static_cast<size_t>(elem_offset), element_count,
             scatter && (elem_offset != 0 || element_count != static_cast<size_t>(nelems))};
@@ -63,6 +64,9 @@ __device__ __noinline__ void GDAContext::internal_reduce_wg_proxy_nopxn(T *dst, 
   const int proxies = static_cast<int>(min(static_cast<size_t>(local_size), useful_proxies));
   const int proxy_chunk = (nelems + proxies - 1) / proxies;
 
+  // Peer input may be updated in place immediately before this collective.
+  internal_sync_wg(constmem.my_pe, pe_start, 1, pe_size, p_sync, wf_info);
+
   if (local_slot < proxies) {
     const int begin = local_slot * proxy_chunk;
     const int count = min(proxy_chunk, nelems - begin);
@@ -79,13 +83,18 @@ __device__ __noinline__ void GDAContext::internal_reduce_wg_proxy_nopxn(T *dst, 
     const int begin = local_slot * proxy_chunk;
     const int count = min(proxy_chunk, nelems - begin);
     const int tile_elems = max(1, static_cast<int>(ROCSHMEM_REDUCE_MIN_WRKDATA_SIZE * sizeof(double) / sizeof(T)));
+
     for (int node = 1; node < node_count; node++) {
       const int remote_proxy = pe_start + node * local_size + local_slot;
+
       for (int offset = 0; offset < count; offset += tile_elems) {
         const int tile = min(tile_elems, count - offset);
         const uint32_t qp_row = static_cast<uint32_t>(blockIdx.x) % num_qps_per_pe;
         const int qp_index = qp_row * constmem.num_pes + remote_proxy;
         internal_getmem_wg(p_wrk, dst + begin + offset, static_cast<size_t>(tile) * sizeof(T), remote_proxy, qp_index, wf_info);
+
+        // The network GET completes on thread zero; all workers must wait before reading scratch.
+        __syncthreads();
         gda_compute_reduce<T, Op>(p_wrk, dst + begin + offset, tile, wg_id, wg_size);
       }
     }
@@ -137,23 +146,30 @@ __device__ bool GDAContext::internal_try_reduce_wg_proxy(GDATeam *team_obj, T *d
   }
 
   const auto *info = team_obj->tinfo_wrt_world;
+
   if (!constmem.pxn_enabled) {
+
     // Preserve the validated unrestricted segmented algorithm and thresholds.
     const int local_size = constmem.ipc_shm_size;
+
     if (static_cast<size_t>(nelems) * sizeof(T) < kHierarchicalMinBytes || info->stride != 1 || local_size <= 1 ||
         constmem.ipc_stride != 1 || info->pe_start % local_size != 0 || info->size % local_size != 0 ||
         info->size <= local_size) {
       return false;
     }
+
     internal_reduce_wg_proxy_nopxn<T, Op>(dest, source, nelems, team_obj, wf_info);
   } else {
     if (proxy::SelectProxyCollectiveLayout(team_obj, info->pe_start, info->stride, team_obj->num_pes) ==
         proxy::ProxyCollectiveLayout::None) {
       return false;
     }
+
     internal_reduce_wg_ipc_domain_pxn<T, Op, false>(team_obj, dest, source, nelems);
   }
+
   barrier_wg(reinterpret_cast<rocshmem_team_t>(team_obj));
+
   return true;
 }
 
@@ -179,7 +195,7 @@ __device__ __noinline__ void GDAContext::internal_reduce_wg_ipc_domain_pxn(GDATe
   const size_t wanted_end = wanted_begin + nelems;
   const uint64_t operation = team_obj->proxy_data_route_sequence + team_obj->pool_index_;
   const size_t total_bytes = range.total_elements * sizeof(T);
-  const int requested = min(min(8, ROCSHMEM_BARRIER_SYNC_SIZE / view.ipc_domain_count),
+  const int requested = min(min(8, ROCSHMEM_PROXY_PLAN_CAPACITY / view.ipc_domain_count),
                             static_cast<int>(max(size_t{1}, (total_bytes + 65535) / 65536)));
   int lanes = 0;
   const int *owners = internal_build_reduction_proxy_plan_wg(team_obj, operation, requested, lanes);
@@ -189,6 +205,7 @@ __device__ __noinline__ void GDAContext::internal_reduce_wg_ipc_domain_pxn(GDATe
   for (int domain = 0; domain < view.ipc_domain_count; domain++) {
     if (view.domain_first(domain) == constmem.ipc_first_pe) {
       local_domain = domain;
+
       for (int lane = 0; lane < lanes; lane++) {
         if (owners[domain * requested + lane] == constmem.my_pe) {
           local_lane = lane;
@@ -196,9 +213,12 @@ __device__ __noinline__ void GDAContext::internal_reduce_wg_ipc_domain_pxn(GDATe
       }
     }
   }
+
   if (local_domain < 0) {
     LOGD_ERROR_ABORT("PXN reduction has no local IPC domain");
   }
+
+  const auto local_members = proxy::GetProxyDomainMembers(view, local_domain);
 
   const int tid = get_flat_block_id();
   const int block_size = get_flat_block_size();
@@ -219,74 +239,103 @@ __device__ __noinline__ void GDAContext::internal_reduce_wg_ipc_domain_pxn(GDATe
     for (size_t base = range.segment_begin(segment); base < finish; base += lanes * tile_count) {
       const size_t offset = base + static_cast<size_t>(max(0, local_lane)) * tile_count;
       const int count = local_lane >= 0 && offset < finish ? static_cast<int>(min(tile_count, finish - offset)) : 0;
+
       if (count > 0 && view.is_world) {
+
         // Contiguous IPC membership permits the existing vectorized local fold.
         // This changes only memory access, not the segment/exchange protocol.
         internal_fused_ipc_reduce<T, Op>(partial, source + offset, 0, count, constmem.ipc_shm_size,
                                          ipcImpl_.shm_rank, tid, block_size);
       } else if (count > 0) {
         bool first = true;
-        for (int rank = 0; rank < team_obj->num_pes; rank++) {
-          const int member = team_obj->get_pe_in_world(rank);
-          if (member < constmem.ipc_first_pe || member >= proxy::WorldProxyIpcDomainEnd(constmem.ipc_first_pe)) {
-            continue;
-          }
+
+        for (int local_rank = 0; local_rank < local_members.count; local_rank++) {
+          const int member = team_obj->get_pe_in_world(local_members.first_rank + local_rank);
           T *input = const_cast<T *>(source + offset);
+
           if (member != constmem.my_pe) {
             int local_slot = -1;
+
             if (!ipcImpl_.isIpcAvailable(constmem.my_pe, member, &local_slot)) {
               LOGD_ERROR_ABORT("PXN reduction member is not IPC accessible");
             }
+
             input = reinterpret_cast<T *>(get_local_ptr(source + offset, local_slot));
           }
+
           for (int i = tid; i < count; i += block_size) {
             T value = uncached_load(input + i);
+
             if (first) {
               partial[i] = value;
             } else {
               OpWrap<Op>::Calc(&value, partial + i, 0);
             }
           }
+
           __syncthreads();
           first = false;
         }
       }
+
       internal_proxy_sync_wg(team_obj, p_sync, wf_info, epoch++);
 
+      // Step 1: send each domain partial and fold before receive-slot reuse.
       for (int domain = 1; domain < view.ipc_domain_count; domain++) {
-        if (local_domain == domain && count > 0) {
-          internal_proxy_putmem_wg(received, partial, static_cast<size_t>(count) * sizeof(T),
-                                   owners[local_lane], qp_row, wf_info);
-        }
-        internal_proxy_sync_wg(team_obj, p_sync, wf_info, epoch++);
+        internal_proxy_send_phase<ThreadScope::wg>(team_obj, p_sync, wf_info, epoch++, qp_row,
+            [&] __device__() {
+              if (local_domain == domain && count > 0) {
+                const int receiver = owners[local_lane];
+                const auto task = proxy::MakeProxyTransferTask(
+                    constmem.my_pe, receiver, received, partial,
+                    static_cast<size_t>(count) * sizeof(T));
+                internal_proxy_execute_transfer<ThreadScope::wg, proxy::ProxyTransferPhase::Send>(task, qp_row, wf_info);
+              }
+            });
         if (local_domain == 0 && count > 0) {
           for (int i = tid; i < count; i += block_size) {
             T value = uncached_load(received + i);
             OpWrap<Op>::Calc(&value, partial + i, 0);
           }
+
           __syncthreads();
         }
+
         internal_proxy_sync_wg(team_obj, p_sync, wf_info, epoch++);
       }
-      if (local_domain == 0 && count > 0) {
-        for (int domain = 1; domain < view.ipc_domain_count; domain++) {
-          internal_proxy_putmem_wg(partial, partial, static_cast<size_t>(count) * sizeof(T),
-                                   owners[domain * requested + local_lane], qp_row, wf_info);
-        }
-      }
-      internal_proxy_sync_wg(team_obj, p_sync, wf_info, epoch++);
 
-      // Allreduce reads every segment; reduce-scatter reads only its own output.
-      for (int lane = 0; lane < lanes; lane++) {
-        const size_t lane_begin = base + lane * tile_count;
-        const size_t begin = max(lane_begin, wanted_begin);
-        const size_t end = min(min(lane_begin + tile_count, finish), wanted_end);
-        if (begin < end) {
-          internal_proxy_getmem_wg(dest + begin - wanted_begin, partial + begin - lane_begin, (end - begin) * sizeof(T),
-                                   owners[local_domain * requested + lane], 0, wf_info);
-        }
-      }
-      internal_proxy_sync_wg(team_obj, p_sync, wf_info, epoch++);
+      // Step 2: return the completed reduction to each domain owner.
+      internal_proxy_send_phase<ThreadScope::wg>(team_obj, p_sync, wf_info, epoch++, qp_row,
+          [&] __device__() {
+            if (local_domain == 0 && count > 0) {
+              for (int domain = 1; domain < view.ipc_domain_count; domain++) {
+                const int receiver = owners[domain * requested + local_lane];
+                const auto task = proxy::MakeProxyTransferTask(
+                    constmem.my_pe, receiver, partial, partial,
+                    static_cast<size_t>(count) * sizeof(T));
+                internal_proxy_execute_transfer<ThreadScope::wg, proxy::ProxyTransferPhase::Send>(task, qp_row, wf_info);
+              }
+            }
+          });
+
+      // Step 3: gather local outputs before the next tile reuses partials.
+      internal_proxy_distribute_phase<ThreadScope::wg>(team_obj, p_sync, wf_info, epoch++, qp_row,
+          [&] __device__() {
+
+            // Allreduce reads every segment; reduce-scatter reads only its own output.
+            for (int lane = 0; lane < lanes; lane++) {
+              const size_t lane_begin = base + lane * tile_count;
+              const size_t begin = max(lane_begin, wanted_begin);
+              const size_t end = min(min(lane_begin + tile_count, finish), wanted_end);
+
+              if (begin < end) {
+                const auto task = proxy::MakeProxyReadTask(
+                    owners[local_domain * requested + lane], constmem.my_pe, dest + begin - wanted_begin,
+                    partial + begin - lane_begin, (end - begin) * sizeof(T));
+                internal_proxy_execute_transfer<ThreadScope::wg, proxy::ProxyTransferPhase::Distribute>(task, 0, wf_info);
+              }
+            }
+          });
     }
   }
 
@@ -294,6 +343,7 @@ __device__ __noinline__ void GDAContext::internal_reduce_wg_ipc_domain_pxn(GDATe
     team_obj->proxy_reduce_sync_epoch = epoch;
     team_obj->proxy_data_route_sequence++;
   }
+
   __syncthreads();
 }
 
@@ -303,6 +353,7 @@ template <typename T, ROCSHMEM_OP Op, bool ReduceScatter>
 __device__ bool GDAContext::reduce_wave_pxn(rocshmem_team_t team, T *dst, const T *src, int nelems) {
   GDATeam *team_obj = reinterpret_cast<GDATeam *>(team);
   const auto *info = team_obj->tinfo_wrt_world;
+
   return internal_try_collective_pxn(team_obj, info->pe_start, info->stride, team_obj->num_pes, "reduce_wave",
       [&] __device__() {
         if (proxy::SelectProxyCollectiveLayout(team_obj, info->pe_start, info->stride, team_obj->num_pes) ==
@@ -319,6 +370,7 @@ __device__ bool GDAContext::reduce_wave_pxn(rocshmem_team_t team, T *dst, const 
         ActiveWFInfo wf_info(ctx_id_, ThreadScope::wave);
         int64_t epoch = static_cast<int64_t>(team_obj->proxy_reduce_sync_epoch);
         long *p_sync = team_obj->reduce_pSync;
+
         if (total == 0) {
           internal_proxy_sync_wave(team_obj, p_sync, wf_info, epoch++);
         }
@@ -329,27 +381,34 @@ __device__ bool GDAContext::reduce_wave_pxn(rocshmem_team_t team, T *dst, const 
           internal_proxy_sync_wave(team_obj, p_sync, wf_info, epoch++);
           const size_t begin = max(offset, wanted_begin);
           const size_t end = min(offset + count, wanted_end);
+
           for (int rank = 0; rank < team_obj->num_pes; rank++) {
             if (!internal_broadcastmem_wave_pxn(team_obj, received, stage, count * sizeof(T),
                                                    team_obj->get_pe_in_world(rank), p_sync, wf_info, epoch)) {
               return false;
             }
+
             for (size_t i = begin + get_flat_block_id() % WF_SIZE; i < end; i += WF_SIZE) {
               T value = uncached_load(received + i - offset);
+
               if (rank == 0) {
                 dst[i - wanted_begin] = value;
               } else {
                 OpWrap<Op>::Calc(&value, dst + i - wanted_begin, 0);
               }
             }
+
             internal_proxy_sync_wave(team_obj, p_sync, wf_info, epoch++);
           }
         }
+
         if (is_thread_zero_in_wave()) {
           team_obj->proxy_reduce_sync_epoch = epoch;
         }
+
         __threadfence_system();
         __builtin_amdgcn_wave_barrier();
+
         return true;
       });
 }
@@ -381,20 +440,25 @@ __device__ __noinline__ void GDAContext::internal_fused_ipc_reduce(T *dst, const
                          (reinterpret_cast<uintptr_t>(dst) % alignof(VecT)) == 0;
     if (aligned && (source_offset % vec_width) == 0 && (count % vec_width) == 0) {
       const int vectors = count / vec_width;
+
       for (int i = wg_id; i < vectors; i += wg_size) {
         VecT result = reinterpret_cast<const VecT *>(segment_src)[i];
         T *result_elem = reinterpret_cast<T *>(&result);
+
         for (int slot = 0; slot < local_size; ++slot) {
           if (slot == local_slot) continue;
           const T *peer_src = reinterpret_cast<const T *>(get_local_ptr(src, slot)) + source_offset;
           VecT value = reinterpret_cast<const VecT *>(peer_src)[i];
           T *value_elem = reinterpret_cast<T *>(&value);
+
           for (int v = 0; v < vec_width; ++v) {
             OpWrap<Op>::Calc(value_elem + v, result_elem + v, 0);
           }
         }
+
         reinterpret_cast<VecT *>(dst)[i] = result;
       }
+
       used_vector_path = true;
     }
   }
@@ -404,14 +468,17 @@ __device__ __noinline__ void GDAContext::internal_fused_ipc_reduce(T *dst, const
   if (!used_vector_path) {
     for (int i = wg_id; i < count; i += wg_size) {
       T result = src[source_offset + i];
+
       for (int slot = 0; slot < local_size; ++slot) {
         if (slot == local_slot) continue;
         const T *peer_src = reinterpret_cast<const T *>(get_local_ptr(src, slot)) + source_offset;
         OpWrap<Op>::Calc(const_cast<T *>(peer_src + i), &result, 0);
       }
+
       dst[i] = result;
     }
   }
+
   __syncthreads();
 }
 
@@ -484,6 +551,7 @@ __device__ void GDAContext::internal_ring_allreduce_das(T *dst, const T *src, in
 
   int off_seg, off_send, off_recv;
   int send_pe = (my_pe_in_team + 1) % PE_size;
+
   // send_pe is relative to team, convert it relative to team world
   send_pe = team_obj->get_pe_in_world(send_pe);
   long wait_val;  // NOLINT(runtime/int)
@@ -494,10 +562,12 @@ __device__ void GDAContext::internal_ring_allreduce_das(T *dst, const T *src, in
   for (int i = wg_id; i < nelems; i += wg_size) {
     dst[i] = src[i];
   }
+
   __syncthreads();
 
   for (int seg = 0; seg < n_seg; seg++) {
     off_seg = seg * seg_size;
+
     // Loop 2 in the algorithm above
     for (int iter = 0; iter < PE_size - 1; iter++) {
       off_send = (((my_pe_in_team + 1 - iter + 2 * PE_size) % PE_size) * chunk_size);
@@ -519,6 +589,7 @@ __device__ void GDAContext::internal_ring_allreduce_das(T *dst, const T *src, in
 #endif  // ROCSHMEM_ARCH_HYGON
         wait_until(&pSync[iter], ROCSHMEM_CMP_EQ, wait_val);
       }
+
       __syncthreads();
       gda_compute_reduce<T, Op>(&pWrk[off_recv], &dst[off_seg + off_recv], chunk_size, wg_id, wg_size);
     }
@@ -539,14 +610,17 @@ __device__ void GDAContext::internal_ring_allreduce_das(T *dst, const T *src, in
 #endif  // ROCSHMEM_ARCH_HYGON
         wait_until(&pSync[iter], ROCSHMEM_CMP_EQ, wait_val);
       }
+
       __syncthreads();
     }
   }
+
   __syncthreads();
 
   if (is_thread_zero_in_block()) {
     team_obj->reduce_sequence_number += n_seg;
   }
+
   __syncthreads();
 }
 
@@ -566,13 +640,16 @@ __device__ int GDAContext::reduce_wg_das(rocshmem_team_t team, T *dest, const T 
 
   const int pe_start = team_obj->tinfo_wrt_world->pe_start;
   const int stride = team_obj->tinfo_wrt_world->stride;
+
   if (internal_try_collective_pxn(team_obj, pe_start, stride, PE_size, "allreduce",
       [&] __device__() {
         if (proxy::SelectProxyCollectiveLayout(team_obj, pe_start, stride, PE_size) ==
             proxy::ProxyCollectiveLayout::None) {
           return false;
         }
+
         internal_try_sync_pxn(team_obj, team_obj->barrier_pSync, ThreadScope::wg);
+
         return nreduce == 0 || internal_try_reduce_wg_proxy<T, Op>(team_obj, dest, source, nreduce, wf_info);
       })) {
     return ROCSHMEM_SUCCESS;
@@ -593,20 +670,24 @@ __device__ int GDAContext::reduce_wg_das(rocshmem_team_t team, T *dest, const T 
   } else {
     if (ring_pSync <= ROCSHMEM_REDUCE_SYNC_SIZE) {
       size_t ring_pWrk = provided_pWrk;
+
       // integer division truncating value
       int chunk_size = ring_pWrk / PE_size;
       int seg_size = chunk_size * PE_size;
 
       // integer division truncating value
       int n_seg = nreduce / seg_size;
+
       // integer division rounding up
       int n_seg_up = (nreduce - 1) / seg_size + 1;
+
       // recalculate chunk_size
       chunk_size = seg_size / PE_size;
 
       if (n_seg > 0) {
         internal_ring_allreduce_das<T, Op>(dest, source, nreduce, team_obj, n_seg, seg_size, chunk_size, wf_info);
       }
+
       if (n_seg_up > n_seg) {
         T *p_dst = (dest + (n_seg * seg_size));
         const T *p_src = (source + (n_seg * seg_size));
@@ -619,6 +700,7 @@ __device__ int GDAContext::reduce_wg_das(rocshmem_team_t team, T *dest, const T 
         }
 
         if ((p_chunk * PE_size) < p_count) {
+
           // Final elements need to use direct_allreduce
           p_count -= (p_chunk * PE_size);
           p_dst += (p_chunk * PE_size);
@@ -629,10 +711,13 @@ __device__ int GDAContext::reduce_wg_das(rocshmem_team_t team, T *dest, const T 
       }
     } else {
       LOGD_WARN("Unsupported reduction size for GDA conduit.");
+
       return ROCSHMEM_ERROR;
     }
   }
+
   barrier_wg(team);
+
   return ROCSHMEM_SUCCESS;
 }
 
