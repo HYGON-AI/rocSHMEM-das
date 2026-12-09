@@ -174,8 +174,8 @@ struct ProxyDataRouteCandidates {
   int target_first;
   int target_end;
   bool require_matching_nic;
-  int fixed_source{-1};
-  int fixed_target{-1};
+  int fixed_source{-1};  // Required source world PE; -1 allows any eligible source endpoint.
+  int fixed_target{-1};  // Required target world PE; -1 allows any eligible target endpoint.
   int preferred_source{-1};  // Actual input owner; prefer it only when both endpoints can communicate.
   int preferred_target{-1};  // Actual output owner or the algorithm's preferred domain receiver.
 };
@@ -221,16 +221,19 @@ __device__ inline ProxyTransferKind ClassifyProxyTransfer(int source, int target
 // All planners share membership, NIC filtering and endpoint exclusion.
 __device__ inline bool IsProxyDataEndpoint(const GDATeam *team, int pe, int nic, int fixed_pe,
                                            bool compatible_group, const int *used, int used_count) {
+  // Enforce the fixed world PE and team membership before accessing its NIC mapping.
   if ((fixed_pe >= 0 && fixed_pe != pe) || !IsProxyDataMember(team, pe)) {
     return false;
   }
 
   const int pe_nic = constmem.world_proxy_pe_nic_name_ids[pe];
 
+  // A negative NIC skips this filter; otherwise match an exact NIC or its compatible group.
   if (nic >= 0 && !(compatible_group ? AreProxyNicsCompatible(nic, pe_nic) : nic == pe_nic)) {
     return false;
   }
 
+  // Parallel lanes must not reuse an endpoint already assigned by this plan.
   for (int index = 0; index < used_count; index++) {
     if (used[index] == pe) {
       return false;
@@ -298,8 +301,10 @@ __device__ inline void InitProxyEndpointCounts(
   }
 }
 
-// Equal turns per NIC, then equal turns among that NIC's endpoint PEs. The
-// index identifies an existing task/operation, never a PE-local counter.
+/** 
+ * @brief Equal turns per NIC, then equal turns among that NIC's endpoint PEs. The
+ * transfer_index index identifies an existing task/operation, never a PE-local counter.
+ */
 __device__ __forceinline__ ProxyDataRoute SelectProxyDataRouteImpl(const GDATeam *team, int source_first,
                                                                    int source_end, int target_first, int target_end,
                                                                    bool require_matching_nic, int fixed_source,
@@ -307,6 +312,7 @@ __device__ __forceinline__ ProxyDataRoute SelectProxyDataRouteImpl(const GDATeam
                                                                    const int *used_sources, const int *used_targets,
                                                                    int used_count,
                                                                    const ProxyEndpointCounts *cached_counts) {
+  // Dynamic selection requires a complete mapping and valid world-PE ranges.
   if (!constmem.world_proxy_nic_layout_available || source_first < 0 || target_first < 0 ||
       source_end > constmem.num_pes || target_end > constmem.num_pes) {
     return {};
@@ -324,6 +330,7 @@ __device__ __forceinline__ ProxyDataRoute SelectProxyDataRouteImpl(const GDATeam
       return {};
     }
 
+    // Reject an excluded or otherwise ineligible fixed receiver.
     const int targets = cached_counts != nullptr ? cached_counts->target[target_nic] :
         CountProxyDataEndpoints(team, target_first, target_end, target_nic, fixed_target,
                                 false, used_targets, used_count);
@@ -333,6 +340,7 @@ __device__ __forceinline__ ProxyDataRoute SelectProxyDataRouteImpl(const GDATeam
 
     int groups = 0;
 
+    // Only compatible source NICs with remaining endpoints receive a turn.
     for (int nic = 0; nic < constmem.world_proxy_nic_name_count; nic++) {
       if (!require_matching_nic || AreProxyNicsCompatible(nic, target_nic)) {
         const int count = cached_counts != nullptr ? cached_counts->source[nic] :
@@ -346,6 +354,7 @@ __device__ __forceinline__ ProxyDataRoute SelectProxyDataRouteImpl(const GDATeam
       return {};
     }
 
+    // Rotate NICs first; each full NIC cycle advances the endpoint within that NIC.
     int selected = transfer_index % groups;
     const uint64_t round = transfer_index / groups;
 
@@ -375,6 +384,7 @@ __device__ __forceinline__ ProxyDataRoute SelectProxyDataRouteImpl(const GDATeam
 
   ProxyEndpointCounts local_counts;
 
+  // Reuse counts from the caller's plan, or build them once for this selection.
   if (cached_counts == nullptr) {
     InitProxyEndpointCounts(
         {team, source_first, source_end, target_first, target_end,
@@ -386,8 +396,8 @@ __device__ __forceinline__ ProxyDataRoute SelectProxyDataRouteImpl(const GDATeam
   // Iterate only cached legal pairs. Keep ascending NIC order and the same
   // group/endpoint rotation as the general path below.
   if (nics <= ROCSHMEM_PROXY_NIC_MASK_BITS) {
+    // Intersect legal NIC pairs with targets that still have eligible endpoints.
     uint64_t available_targets = 0;
-
     for (int nic = 0; nic < nics; nic++) {
       if (cached_counts->target[nic] > 0) {
         available_targets |= uint64_t{1} << nic;
@@ -406,6 +416,7 @@ __device__ __forceinline__ ProxyDataRoute SelectProxyDataRouteImpl(const GDATeam
       return {};
     }
 
+    // Each available NIC pair gets one turn, independent of its endpoint count.
     int selected = transfer_index % groups;
     const uint64_t round = transfer_index / groups;
 
@@ -424,6 +435,7 @@ __device__ __forceinline__ ProxyDataRoute SelectProxyDataRouteImpl(const GDATeam
         continue;
       }
 
+      // Select the target NIC by its ordinal among set bits.
       while (selected-- > 0) {
         targets &= targets - 1;
       }
@@ -440,6 +452,7 @@ __device__ __forceinline__ ProxyDataRoute SelectProxyDataRouteImpl(const GDATeam
     return {};
   }
 
+  // Beyond mask capacity, enumerate same-name pairs or all pairs under the plane policy.
   const bool diagonal = require_matching_nic && !constmem.proxy_network_planes_enabled;
   const int pairs = diagonal ? nics : nics * nics;
   int groups = 0;
@@ -509,6 +522,7 @@ __device__ __forceinline__ ProxyDataRoute SelectProxyDataRoute(const ProxyDataRo
   const int target = candidates.preferred_target;
   const auto kind = ClassifyProxyTransfer(source, target, candidates.require_matching_nic);
 
+  // Keep eligible IPC endpoints in both modes; prefer direct RDMA only in auto mode.
   if ((kind == ProxyTransferKind::Ipc ||
        (!constmem.proxy_route_round_robin && kind == ProxyTransferKind::Rdma)) &&
       source >= candidates.source_first && source < candidates.source_end &&
@@ -528,6 +542,7 @@ __device__ __forceinline__ ProxyDataRoute SelectProxyDataRoute(const ProxyDataRo
 
     const int target_nic = constmem.world_proxy_pe_nic_name_ids[candidates.fixed_target];
 
+    // Offset by the target's compatible-member ordinal to spread adjacent tasks across proxies.
     for (int pe = candidates.target_first; pe < candidates.fixed_target; pe++) {
       transfer_index += IsProxyDataMember(candidates.team, pe) &&
                         (!candidates.require_matching_nic ||
@@ -535,6 +550,7 @@ __device__ __forceinline__ ProxyDataRoute SelectProxyDataRoute(const ProxyDataRo
     }
   }
 
+  // Select a compatible NIC pair, then proxy PEs, honoring fixed and excluded endpoints.
   return SelectProxyDataRouteImpl(candidates.team, candidates.source_first, candidates.source_end,
                                   candidates.target_first, candidates.target_end, candidates.require_matching_nic,
                                   candidates.fixed_source, candidates.fixed_target, transfer_index,
@@ -725,6 +741,7 @@ __device__ __forceinline__ ProxyTransferStep GetProxyTransferStep(
 __device__ __forceinline__ ProxyDataRoute SelectTeamProxyDataRoute(const GDATeam *team, int source_first,
                                                                    int target_first, uint64_t transfer_index,
                                                                    int source_owner = -1, int target_owner = -1) {
+  // Known data owners allow auto mode to prefer direct endpoints before selecting proxies.
   if (source_owner >= 0 && target_owner >= 0) {
     return PlanProxyTransfer(
         {team, source_first, WorldProxyIpcDomainEnd(source_first),
@@ -732,12 +749,14 @@ __device__ __forceinline__ ProxyDataRoute SelectTeamProxyDataRoute(const GDATeam
         source_owner, target_owner, transfer_index).route;
   }
 
+  // Without owner hints, select eligible proxies using the complete NIC mapping.
   if (constmem.world_proxy_nic_layout_available) {
     return SelectProxyDataRoute(
         {team, source_first, WorldProxyIpcDomainEnd(source_first),
          target_first, WorldProxyIpcDomainEnd(target_first), constmem.pxn_enabled}, transfer_index);
   }
 
+  // An incomplete mapping uses the fixed domain proxies validated during initialization.
   return {GetValidatedDomainProxy(team, source_first), GetValidatedDomainProxy(team, target_first)};
 }
 
