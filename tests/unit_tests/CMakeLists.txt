@@ -64,7 +64,16 @@ target_sources(
     atomic_wf_queue_gtest.cpp
     envvar_gtest.cpp
     backend_bc_buffer_register_gtest.cpp
+    proxy_layout_host_test.cpp
+    proxy_route_device_test.cpp
 )
+
+set_property(SOURCE proxy_layout_host_test.cpp proxy_route_device_test.cpp
+             APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/src")
+if(CMAKE_CXX_COMPILER MATCHES "hipcc$")
+  set_property(SOURCE proxy_layout_host_test.cpp proxy_route_device_test.cpp
+               APPEND PROPERTY COMPILE_OPTIONS --offload-host-only)
+endif()
 
 if (USE_SDMA)
   target_sources(
