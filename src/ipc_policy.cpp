@@ -213,7 +213,8 @@ __host__ void IpcOnImpl::ipcHostInit(int my_pe, const HEAP_BASES_T &heap_bases,
 
 __host__ void IpcOnImpl::ipcHostInit(int my_pe, const HEAP_BASES_T &heap_bases,
                                      const HEAP_BASES_T &heap_bases_hdp,
-                                     TcpBootstrap *bootstr, size_t heap_size) {
+                                     TcpBootstrap *bootstr, size_t heap_size,
+                                     size_t heap_size_hdp) {
   mnvl_enabled = envvar::ipc_mnvl == 1;
   if (mnvl_enabled) {
     auto mnvl_ranks = getMnvlRanks(my_pe, bootstr->getNranks());
@@ -225,14 +226,14 @@ __host__ void IpcOnImpl::ipcHostInit(int my_pe, const HEAP_BASES_T &heap_bases,
 
     char *base_heap = heap_bases[my_pe];
     char *base_heap_hdp = heap_bases_hdp[my_pe];
-    assert(heap_size);
+    assert(heap_size && heap_size_hdp);
 
     CHECK_HIP(p2pExportInterNodeBuffer(base_heap, heap_size,
                                         &vec_ipc_handle[shm_rank].inner.hsa_mem_fabric_handle));
     vec_ipc_handle[shm_rank].size = heap_size;
-    CHECK_HIP(p2pExportInterNodeBuffer(base_heap_hdp, heap_size,
+    CHECK_HIP(p2pExportInterNodeBuffer(base_heap_hdp, heap_size_hdp,
                                         &vec_ipc_handle_hdp[shm_rank].inner.hsa_mem_fabric_handle));
-    vec_ipc_handle_hdp[shm_rank].size = heap_size;
+    vec_ipc_handle_hdp[shm_rank].size = heap_size_hdp;
 
     size_t ipc_handle_size = sizeof(MemHandle);
     bootstr->groupAllGather(vec_ipc_handle, ipc_handle_size, mnvl_ranks);
