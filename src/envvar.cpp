@@ -40,6 +40,8 @@ namespace envvar {
     const var<bool> uniqueid_with_mpi("UNIQUEID_WITH_MPI", "", false);
     const var<types::debug_level> debug_level("DEBUG_LEVEL", "", types::debug_level::NONE);
     const var<size_t> heap_size("HEAP_SIZE", "", 1L << 30);
+    const var<size_t> heap_size_xdp("HEAP_SIZE_XDP", "", 0);
+    const var<size_t> heap_size_hdp("HEAP_SIZE_HDP", "", 0);
     const var<size_t> max_num_teams("MAX_NUM_TEAMS", "", 40);
     const var<size_t> max_num_host_contexts("MAX_NUM_HOST_CONTEXTS", "", 1);
     const var<size_t> max_num_contexts("MAX_NUM_CONTEXTS", "", 32);

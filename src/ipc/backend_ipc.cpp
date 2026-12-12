@@ -355,9 +355,10 @@ void IPCBackend::initIPC(TcpBootstrap *bootstr) {
   const auto &heap_bases{heap.get_heap_bases()};
   auto heap_size{heap.get_size()};
   const auto &heap_bases_hdp{heap.get_heap_bases_hdp()};
+  auto heap_size_hdp{heap.get_size_hdp()};
 
   ipcImpl.ipcHostInit(my_pe, heap_bases, heap_bases_hdp,
-                      bootstr, heap_size);
+                      bootstr, heap_size, heap_size_hdp);
 }
 
 void IPCBackend::global_exit(int status) {
