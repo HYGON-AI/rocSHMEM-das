@@ -38,12 +38,14 @@ __device__ __forceinline__ void broadcast_proxy_copy_root_wg(char *target, const
       const int4 v2 = input[first + 2 * threads];
       const int4 v3 = input[first + 3 * threads];
       // Match the original Put system-visible store policy, issuing
-      // all four stores together; the stage phase fences every writer.
+      // all four stores together. Complete their use of payload VGPRs before
+      // the next iteration can reuse them; the stage still fences every writer.
       asm volatile(
           "flat_store_dwordx4 %0, %4, glc slc\n"
           "flat_store_dwordx4 %1, %5, glc slc\n"
           "flat_store_dwordx4 %2, %6, glc slc\n"
-          "flat_store_dwordx4 %3, %7, glc slc"
+          "flat_store_dwordx4 %3, %7, glc slc\n"
+          "s_waitcnt vmcnt(0)"
           :
           : "v"(output + first), "v"(output + first + threads),
             "v"(output + first + 2 * threads), "v"(output + first + 3 * threads),
@@ -259,7 +261,8 @@ __device__ __forceinline__ bool proxy_broadcast_validate_team_wg(
           constmem.ipc_stride == 1 && first >= s.pe_start &&
           (first - s.pe_start) % s.local_shm_size == 0 && s.pe_size % s.local_shm_size == 0 &&
           first + s.local_shm_size <= s.pe_start + s.pe_size && s.pe_size > s.local_shm_size &&
-          constmem.gda_provider == GDAProvider::MLX5 && warpSize == WF_SIZE &&
+          (constmem.gda_provider == GDAProvider::MLX5 ||
+           constmem.gda_provider == GDAProvider::SHCA) && warpSize == WF_SIZE &&
           s.ipcImpl_.isIpcAvailable(constmem.my_pe, constmem.my_pe, &self_slot) &&
           self_slot == constmem.my_pe - first) {
         vote = s.local_shm_size;
@@ -1426,6 +1429,10 @@ __device__ bool GDAContext::internal_broadcastmem_wg_proxy_nopxn(void *dst, cons
     return true;
   }
 
+  if (is_thread_zero_in_block())
+    LOGD_TRACE("non-PXN broadcast large=%d provider=%d bytes=%zu",
+               static_cast<int>(nbytes > kProxyBroadcastLargeThreshold),
+               static_cast<int>(constmem.gda_provider), nbytes);
   p.epoch = static_cast<long>(ready_team->bcast_sequence_number % INT64_MAX) + 1;
   proxy_broadcast_begin_epoch_wg(s, p, ops);
   const auto w = proxy_broadcast_make_threads();

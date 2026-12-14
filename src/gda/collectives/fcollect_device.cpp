@@ -13,6 +13,31 @@
 namespace rocshmem {
 namespace {
 
+// Completion is batched at the caller: every PUT uses the original doorbell
+// path. A credit miss drains this producer's partial batch or yields immediately.
+template <typename Put, typename Quiet, typename Publish>
+__device__ __forceinline__ size_t fcollect_put_batch(
+    size_t first, size_t available, size_t count_bytes,
+    FcollectSendCredits &credits, Put put, Quiet quiet, Publish publish) {
+  size_t next = first, charged = 0;
+  while (next < available && next - first < FcollectProgress::window) {
+    const size_t remaining = count_bytes - next * FcollectProgress::slice_bytes;
+    const size_t bytes = remaining < FcollectProgress::slice_bytes
+        ? remaining : FcollectProgress::slice_bytes;
+    if (credits.try_acquire(bytes) != FcollectSendCredits::Acquired) break;
+    put(next, bytes);
+    charged += bytes;
+    ++next;
+  }
+  if (next != first) {
+    quiet();
+    credits.release(charged);
+    publish(next);
+    quiet();  // the registered ready source is now safe to reuse
+  }
+  return next;
+}
+
 // One leader's outstanding readers for a slice. Scalar words avoid a device
 // scratch array; rank selection remains independent of external WG count.
 struct FcollectPendingRanks {
@@ -118,9 +143,9 @@ __device__ __forceinline__ void fcollect_store(long *p, long value) {
   __hip_atomic_store(p, value, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
-// A single atomic word carries both epoch and vote. Each receiver clears its
-// inbox before permitting the sender's next generation. There is one writer
-// per inbox; a remote CAS from zero cannot overtake an unconsumed generation.
+// One word carries both epoch and vote. Each receiver clears its inbox
+// before the next arrival permits the sender to publish a new generation.
+// Each inbox has one publisher; this ordering also protects WRITE publication.
 // All WG threads publish their stores before the leader enters this handshake.
 template <typename Ops>
 __device__ __forceinline__ bool fcollect_vote_wg(
@@ -149,7 +174,8 @@ __device__ __forceinline__ bool fcollect_vote_wg(
         decision = decision && value == epoch;
         fcollect_store(&arrivals[rank], 0);
       }
-      // Post every release before draining QPs; no registered source is reused.
+      // Every release in this phase carries the same value. Drain all peers
+      // before changing the team-owned publication source.
       for (int rank = 1; rank < team->num_pes; ++rank) {
         ops.publish_word(&control[FcollectControl::release], decision ? epoch : -epoch,
                          first + rank * stride);
@@ -262,6 +288,17 @@ __device__ __noinline__ bool GDAContext::try_fcollectmem_same_slot_wg_nopxn(
       } else {
         const int qp = ctx.get_team_qp_index(team, peer);
         auto [address, key] = ctx.qps[qp].get_raddr_info(dst);
+#if defined(GDA_SHCA)
+        if (constmem.gda_provider == GDAProvider::SHCA) {
+          // Team-owned registered source. Every receiver of this
+          // publication phase receives the same value; drain precedes reuse.
+          long *signal = &team->fcollect_control[FcollectControl::signal];
+          fcollect_store(signal, value);
+          ctx.qps[qp].put_nbi(reinterpret_cast<void *>(address), key, signal,
+              ctx.qps[qp].get_lkey(reinterpret_cast<uintptr_t>(signal)), sizeof(long), wf);
+          return;
+        }
+#endif
         ctx.qps[qp].atomic_cas_nofetch(reinterpret_cast<void *>(address), key, value, 0, wf);
       }
     }
@@ -282,7 +319,8 @@ __device__ __noinline__ bool GDAContext::try_fcollectmem_same_slot_wg_nopxn(
   if (topology == 0) {
     bool supported = false;
 #if defined(__HIP_DEVICE_COMPILE__) && ROCSHMEM_ARCH_HYGON && (defined(__gfx936__) || defined(__gfx938__))
-    supported = constmem.gda_provider == GDAProvider::MLX5 && warpSize == WF_SIZE &&
+    supported = (constmem.gda_provider == GDAProvider::MLX5 ||
+                 constmem.gda_provider == GDAProvider::SHCA) && warpSize == WF_SIZE &&
         width > 1 && team->num_pes > width && team->num_pes % width == 0 &&
         constmem.ipc_stride == 1 && constmem.ipc_first_pe >= first &&
         (constmem.ipc_first_pe - first) % width == 0 &&
@@ -313,7 +351,7 @@ __device__ __noinline__ bool GDAContext::try_fcollectmem_same_slot_wg_nopxn(
     return false;
   }
 
-#if !defined(GDA_MLX5)
+#if !defined(GDA_MLX5) && !defined(GDA_SHCA)
   return false;
 #else
 
@@ -357,12 +395,46 @@ __device__ __noinline__ bool GDAContext::try_fcollectmem_same_slot_wg_nopxn(
 
   int cursor=0;
   auto progress_net = [&] __device__ () __attribute__((always_inline)) {
+#if defined(GDA_SHCA)
+    if (constmem.gda_provider == GDAProvider::SHCA) {
+      auto *world = reinterpret_cast<GDATeam *>(device::ROCSHMEM_TEAM_WORLD);
+      auto &credits = world->fcollect_progress->send_credits;
+      size_t floor = local_published;
+      for (int d = 0; d < domains; ++d)
+        if (d != mine) floor = min(floor, next[d]);
+      // Prepare a full window when possible; never wait for credit to do so.
+      if (local_published < chunks && local_published - floor < window) return;
+      bool retired = true;
+      for (int step = 0; step < domains; ++step) {
+        const int d = (cursor + step) % domains;
+        if (d == mine) continue;
+        const int peer = first + d * width + slot;
+        next[d] = fcollect_put_batch(next[d], local_published, count_bytes, credits,
+            [&] __device__ (size_t k, size_t bytes) {
+              const size_t off = offset_bytes + k * slice_bytes;
+              char *out = static_cast<char *>(dst) + static_cast<size_t>(me) * rank_bytes + off;
+              qps[get_team_qp_index(team, peer)].put_nbi(
+                  out, static_cast<const char *>(src) + off, bytes, wf_info, true);
+            },
+            [&] __device__ () { ops.drain(peer); },
+            [&] __device__ (size_t prefix) {
+              ops.publish_word(&ready[me], base + static_cast<long>(prefix), peer);
+            });
+        notified[d] = next[d];
+        retired = retired && next[d] == chunks;
+      }
+      net_done = retired;
+      return;
+    }
+#endif
+#if defined(GDA_MLX5)
     // Poll every connection, then publish only its contiguous ready prefix.
     bool retired=true;
     for(int step=0;!net_done && step<domains;++step) {
       int d=(cursor+step)%domains;
       if(d==mine) continue;
-      auto &qp=qps[get_team_qp_index(team,first+d*width+slot)];
+      const int qp_index=get_team_qp_index(team,first+d*width+slot);
+      auto &qp=qps[qp_index];
       for(int j=0;j<window;++j) {
         auto &v=inflight[d][j];
         if(v.phase==1 || v.phase==3) {
@@ -397,6 +469,7 @@ __device__ __noinline__ bool GDAContext::try_fcollectmem_same_slot_wg_nopxn(
       for(int j=0;j<window;++j) retired=retired && inflight[d][j].phase==0;
     }
     net_done=net_done || retired;
+#endif
   };
   const int waves=threads/WF_SIZE;
   if(waves>=2) {
