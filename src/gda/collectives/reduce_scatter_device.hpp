@@ -989,22 +989,11 @@ __device__ __noinline__ int GDAContext::hybrid_reduce_scatter_wg_nopxn(
     __device__ __forceinline__ void write_nbi_wg(void *dst, const void *src, size_t bytes, int pe) const {
       ctx.internal_putmem_nbi_wg(dst, src, bytes, pe, qp(pe), wf);
     }
-    // Each inbox has one publisher and starts at zero after admission.
-    // Ring credit acknowledges consumption before the next epoch can replace it.
+    // Each inbox starts at zero after admission. Every ready/credit event
+    // increments once; ring epochs therefore match the cumulative count.
     __device__ __forceinline__ void publish_counter(long *word, [[maybe_unused]] long value, int pe) const {
       auto &q = ctx.qps[qp(pe)];
       auto [address, key] = q.get_raddr_info(word);
-#if defined(GDA_SHCA)
-      if (constmem.gda_provider == GDAProvider::SHCA) {
-        // Host initialization guarantees inline8; capture value before return.
-        // Use the same atomic wave reservation as payload and rendezvous
-        // traffic. The generic single-post API has a distinct reservation
-        // discipline; mixing them on a shared context can reuse an SQ slot.
-        q.put_nbi(reinterpret_cast<void *>(address), key,
-                  &value, 0, sizeof(value), wf);
-        return;
-      }
-#endif
       q.atomic_add(reinterpret_cast<void *>(address), key, 1, wf);
     }
   } ops{*this, team_obj, rs_wf};

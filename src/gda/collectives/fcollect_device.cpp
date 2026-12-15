@@ -33,7 +33,7 @@ __device__ __forceinline__ size_t fcollect_put_batch(
     quiet();
     credits.release(charged);
     publish(next);
-    quiet();  // the registered ready source is now safe to reuse
+    quiet();  // complete the ready notification before the next batch
   }
   return next;
 }
@@ -133,7 +133,7 @@ __device__ __forceinline__ bool fcollect_hierarchical_vote(
 // All slots are symmetric, registered, and private to non-PXN WG fcollect.
 struct FcollectControl {
   enum { vote = 0, scratch = 1, decision = 2, release = 3,
-         signal = 4, sync_sequence = 5 };
+         sync_sequence = 5 };
 };
 
 __device__ __forceinline__ long fcollect_load(const long *p) {
@@ -174,8 +174,8 @@ __device__ __forceinline__ bool fcollect_vote_wg(
         decision = decision && value == epoch;
         fcollect_store(&arrivals[rank], 0);
       }
-      // Every release in this phase carries the same value. Drain all peers
-      // before changing the team-owned publication source.
+      // Every release in this phase carries the same value. Complete all
+      // network publications before returning from this handshake.
       for (int rank = 1; rank < team->num_pes; ++rank) {
         ops.publish_word(&control[FcollectControl::release], decision ? epoch : -epoch,
                          first + rank * stride);
@@ -288,19 +288,15 @@ __device__ __noinline__ bool GDAContext::try_fcollectmem_same_slot_wg_nopxn(
       } else {
         const int qp = ctx.get_team_qp_index(team, peer);
         auto [address, key] = ctx.qps[qp].get_raddr_info(dst);
-#if defined(GDA_SHCA)
-        if (constmem.gda_provider == GDAProvider::SHCA) {
-          // Team-owned registered source. Every receiver of this
-          // publication phase receives the same value; drain precedes reuse.
-          long *signal = &team->fcollect_control[FcollectControl::signal];
-          fcollect_store(signal, value);
-          ctx.qps[qp].put_nbi(reinterpret_cast<void *>(address), key, signal,
-              ctx.qps[qp].get_lkey(reinterpret_cast<uintptr_t>(signal)), sizeof(long), wf);
-          return;
-        }
-#endif
         ctx.qps[qp].atomic_cas_nofetch(reinterpret_cast<void *>(address), key, value, 0, wf);
       }
+    }
+    // Ready prefixes accumulate across batches and bank reuse. Publish the
+    // newly completed slice count, matching MLX5's per-slice ADD semantics.
+    __device__ __forceinline__ void publish_ready(long *dst, long delta, int peer) const {
+      auto &q = ctx.qps[ctx.get_team_qp_index(team, peer)];
+      auto [address, key] = q.get_raddr_info(dst);
+      q.atomic_add(reinterpret_cast<void *>(address), key, delta, wf);
     }
     __device__ __forceinline__ void drain(int peer) const {
       int slot = -1;
@@ -418,7 +414,7 @@ __device__ __noinline__ bool GDAContext::try_fcollectmem_same_slot_wg_nopxn(
             },
             [&] __device__ () { ops.drain(peer); },
             [&] __device__ (size_t prefix) {
-              ops.publish_word(&ready[me], base + static_cast<long>(prefix), peer);
+              ops.publish_ready(&ready[me], static_cast<long>(prefix - next[d]), peer);
             });
         notified[d] = next[d];
         retired = retired && next[d] == chunks;
