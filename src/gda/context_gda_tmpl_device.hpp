@@ -100,7 +100,8 @@ template <typename T>
 __device__ void GDAContext::amo_add(void *dst, T value, int pe) {
   if constexpr (sizeof(T) != 8) { LOGD_ERROR_ABORT("gda::amo_add not implemented for non-64bit types"); }//TODO:support for non-uint64t
   int local_pe{-1};
-  if (ipcImpl_.isIpcAvailable(constmem.my_pe, pe, &local_pe)) {
+  if (constmem.ipc_shm_size == constmem.num_pes &&
+      ipcImpl_.isIpcAvailable(constmem.my_pe, pe, &local_pe)) {
     ipcImpl_.ipcAMOAdd(reinterpret_cast<T *>(get_local_ptr(dst, local_pe)), value);
     return;
   }
@@ -153,7 +154,8 @@ __device__ T GDAContext::amo_swap(void *dst, T value, int pe) {
   if constexpr (sizeof(T) != 8) { LOGD_ERROR_ABORT("gda::amo_swap not implemented for non-64bit types"); }//TODO:support for non-uint64t
   T ret_val;
   int local_pe{-1};
-  if (ipcImpl_.isIpcAvailable(constmem.my_pe, pe, &local_pe)) {
+  if (constmem.ipc_shm_size == constmem.num_pes &&
+      ipcImpl_.isIpcAvailable(constmem.my_pe, pe, &local_pe)) {
     ret_val = ipcImpl_.ipcAMOSwap(reinterpret_cast<T *>(get_local_ptr(dst, local_pe)), value);
     return ret_val;
   }
@@ -189,7 +191,8 @@ __device__ T GDAContext::amo_fetch_and(void *dst, T value, int pe) {
   if constexpr (sizeof(T) != 8) { LOGD_ERROR_ABORT("gda::amo_fetch_and not implemented for non-64bit types"); }//TODO:support for non-uint64t
   T ret_val;
   int local_pe{-1};
-  if (ipcImpl_.isIpcAvailable(constmem.my_pe, pe, &local_pe)) {
+  if (constmem.ipc_shm_size == constmem.num_pes &&
+      ipcImpl_.isIpcAvailable(constmem.my_pe, pe, &local_pe)) {
     ret_val = ipcImpl_.ipcAMOFetchAnd(reinterpret_cast<T *>(get_local_ptr(dst, local_pe)), value);
     return ret_val;
   }
@@ -227,7 +230,8 @@ __device__ T GDAContext::amo_fetch_or(void *dst, T value, int pe) {
   if constexpr (sizeof(T) != 8) { LOGD_ERROR_ABORT("gda::amo_fetch_or not implemented for non-64bit types"); }//TODO:support for non-uint64t
   T ret_val;
   int local_pe{-1};
-  if (ipcImpl_.isIpcAvailable(constmem.my_pe, pe, &local_pe)) {
+  if (constmem.ipc_shm_size == constmem.num_pes &&
+      ipcImpl_.isIpcAvailable(constmem.my_pe, pe, &local_pe)) {
     ret_val = ipcImpl_.ipcAMOFetchOr(reinterpret_cast<T *>(get_local_ptr(dst, local_pe)), value);
     return ret_val;
   }
@@ -265,7 +269,8 @@ __device__ T GDAContext::amo_fetch_xor(void *dst, T value, int pe) {
   if constexpr (sizeof(T) != 8) { LOGD_ERROR_ABORT("gda::amo_fetch_xor not implemented for non-64bit types"); }//TODO:support for non-uint64t
   T ret_val;
   int local_pe{-1};
-  if (ipcImpl_.isIpcAvailable(constmem.my_pe, pe, &local_pe)) {
+  if (constmem.ipc_shm_size == constmem.num_pes &&
+      ipcImpl_.isIpcAvailable(constmem.my_pe, pe, &local_pe)) {
     ret_val = ipcImpl_.ipcAMOFetchXor(reinterpret_cast<T *>(get_local_ptr(dst, local_pe)), value);
     return ret_val;
   }
@@ -302,7 +307,8 @@ template <typename T>
 __device__ void GDAContext::amo_cas(void *dst, T value, T cond, int pe) {
   if constexpr (sizeof(T) != 8) { LOGD_ERROR_ABORT("gda::amo_cas not implemented for non-64bit types"); }//TODO:support for non-uint64t
   int local_pe{-1};
-  if (ipcImpl_.isIpcAvailable(constmem.my_pe, pe, &local_pe)) {
+  if (constmem.ipc_shm_size == constmem.num_pes &&
+      ipcImpl_.isIpcAvailable(constmem.my_pe, pe, &local_pe)) {
     ipcImpl_.ipcAMOCas(reinterpret_cast<T *>(get_local_ptr(dst, local_pe)), value);
     return;
   }
@@ -328,7 +334,8 @@ __device__ T GDAContext::amo_fetch_add(void *dst, T value, int pe) {
   if constexpr (sizeof(T) != 8) { LOGD_ERROR_ABORT("gda::amo_fetch_add not implemented for non-64bit types"); }//TODO:support for non-uint64t
   T ret_val = 0;
   int local_pe{-1};
-  if (ipcImpl_.isIpcAvailable(constmem.my_pe, pe, &local_pe)) {
+  if (constmem.ipc_shm_size == constmem.num_pes &&
+      ipcImpl_.isIpcAvailable(constmem.my_pe, pe, &local_pe)) {
     ret_val = ipcImpl_.ipcAMOFetchAdd(reinterpret_cast<T *>(get_local_ptr(dst, local_pe)), value);
     return ret_val;
   }
@@ -355,7 +362,8 @@ __device__ T GDAContext::amo_fetch_cas(void *dst, T value, T cond, int pe) {
   if constexpr (sizeof(T) != 8) { LOGD_ERROR_ABORT("gda::amo_fetch_cas not implemented for non-64bit types"); }//TODO:support for non-uint64t
   T ret_val;
   int local_pe{-1};
-  if (ipcImpl_.isIpcAvailable(constmem.my_pe, pe, &local_pe)) {
+  if (constmem.ipc_shm_size == constmem.num_pes &&
+      ipcImpl_.isIpcAvailable(constmem.my_pe, pe, &local_pe)) {
     ret_val = ipcImpl_.ipcAMOFetchCas(reinterpret_cast<T *>(get_local_ptr(dst, local_pe)), cond, value);
     return ret_val;
   }
@@ -1460,7 +1468,8 @@ __device__ void GDAContext::internal_amo_add(void *dst, T value, int pe,
     int qp_index, ActiveWFInfo &wf_info) {
   if constexpr (sizeof(T) != 8) { LOGD_ERROR_ABORT("gda::amo_add not implemented for non-64bit types"); }//TODO:support for non-uint64t
   int local_pe{-1};
-  if (ipcImpl_.isIpcAvailable(constmem.my_pe, pe, &local_pe)) {
+  if (constmem.ipc_shm_size == constmem.num_pes &&
+      ipcImpl_.isIpcAvailable(constmem.my_pe, pe, &local_pe)) {
     ipcImpl_.ipcAMOAdd(reinterpret_cast<T *>(get_local_ptr(dst, local_pe)), value);
     return;
   }
@@ -1484,7 +1493,8 @@ __device__ T GDAContext::internal_amo_fetch_add(void *dst, T value, int pe,
     int qp_index, ActiveWFInfo &wf_info) {
   if constexpr (sizeof(T) != 8) { LOGD_ERROR_ABORT("gda::amo_fadd not implemented for non-64bit types"); }//TODO:support for non-uint64t
   int local_pe{-1};
-  if (ipcImpl_.isIpcAvailable(constmem.my_pe, pe, &local_pe)) {
+  if (constmem.ipc_shm_size == constmem.num_pes &&
+      ipcImpl_.isIpcAvailable(constmem.my_pe, pe, &local_pe)) {
     return ipcImpl_.ipcAMOFetchAdd(reinterpret_cast<T *>(get_local_ptr(dst, local_pe)), value);
   }
 
@@ -1509,7 +1519,8 @@ __device__ T GDAContext::internal_amo_swap(void *dst, T value, int pe,
     int qp_index, ActiveWFInfo &wf_info) {
   if constexpr (sizeof(T) != 8) { LOGD_ERROR_ABORT("gda::amo_set not implemented for non-64bit types"); }//TODO:support for non-uint64t
   int local_pe{-1};
-  if (ipcImpl_.isIpcAvailable(constmem.my_pe, pe, &local_pe)) {
+  if (constmem.ipc_shm_size == constmem.num_pes &&
+      ipcImpl_.isIpcAvailable(constmem.my_pe, pe, &local_pe)) {
     return ipcImpl_.ipcAMOSwap(reinterpret_cast<T *>(get_local_ptr(dst, local_pe)), value);
   }
 
