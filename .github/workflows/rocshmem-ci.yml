@@ -223,6 +223,10 @@ jobs:
       image: ${{ vars.ROCSHMEM_K8S_DISPATCHER_IMAGE || '10.16.1.152:5000/hcu/base/dtk:26.10-rockylinux8.6-py3.12' }}
     env:
       MN_IMAGE: ${{ needs.build-package.outputs.image }}
+      CPU_KERNEL_NUM: ${{ vars.CPU_KERNEL_NUM }}
+      TEST_MEMORY_REQUEST: ${{ vars.TEST_MEMORY_REQUEST }}
+      TEST_MEMORY_LIMIT: ${{ vars.TEST_MEMORY_LIMIT }}
+      TEST_RDMA_COUNT: ${{ vars.TEST_RDMA_COUNT }}
       PIP_INDEX_URL: https://mirrors.ustc.edu.cn/pypi/simple
       SHCA_TOOLS_RPM_BASE_URL: ${{ vars.SHCA_TOOLS_RPM_BASE_URL }}
       ROCSHMEM_CI_ROCKY_REPO: https://mirrors.ustc.edu.cn/rocky/8
