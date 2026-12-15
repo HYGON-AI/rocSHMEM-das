@@ -537,6 +537,7 @@ class QueuePair {
   __device__ __forceinline__ void shca_check_cqe_error(
       const volatile shca_cqe64 *cqe, uint8_t opcode, uint64_t cq_index);
   __device__ void shca_quiet();
+  __device__ void shca_quiet_wave();
   __device__ void shca_quiet_single();
   __device__ void shca_quiet_dp_single_lane();
   __device__ void shca_post_wqe_rma(int32_t length, uintptr_t raddr,
