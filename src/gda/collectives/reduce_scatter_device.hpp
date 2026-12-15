@@ -638,7 +638,8 @@ __device__ __forceinline__ bool try_wg(
   const size_t tiles = bytes / kSliceBytes + (bytes % kSliceBytes != 0);
   const bool epochs_ok = workload_ok &&
       tiles <= static_cast<size_t>(INT64_MAX) / static_cast<size_t>(domains - 1);
-  bool supported = constmem.gda_provider == GDAProvider::MLX5 &&
+  bool supported = (constmem.gda_provider == GDAProvider::MLX5 ||
+                    constmem.gda_provider == GDAProvider::SHCA) &&
       workload_ok && epochs_ok && slot >= 0 && slot < local &&
       constmem.ipc_stride == 1 && first % local == 0 && rank >= 0 && rank < ranks &&
       rank % local == slot && constmem.ipc_first_pe == first + (rank / local) * local;
@@ -672,6 +673,9 @@ __device__ __forceinline__ bool try_wg(
 
   const State<T> s = make_state<T>(layout, source, nreduce, offset, count,
                                   first, rank, ranks, local, slot, ops);
+  if (is_thread_zero_in_block())
+    LOGD_TRACE("non-PXN reduce-scatter ring=%d provider=%d bytes=%zu",
+               static_cast<int>(!small), static_cast<int>(constmem.gda_provider), bytes);
   if (small) small_wg<T, Op>(dest, s, ops);
   else pipeline_wg<T, Op>(dest, s, ops);
   publish_wg(ops);
