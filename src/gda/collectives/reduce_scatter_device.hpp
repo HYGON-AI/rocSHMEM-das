@@ -519,7 +519,7 @@ __device__ __forceinline__ void small_wg(T *dest, const State<T> &s, const Ops &
                         s.count, nullptr);
     publish_wg(ops);
     if (is_thread_zero_in_block()) {
-      ops.publish_counter(ready_word(s, s.team_rank), 1, s.first_rank + outgoing);
+      ops.add(ready_word(s, s.team_rank), 1, s.first_rank + outgoing);
       ops.wait(ready_word(s, incoming), 1);
     }
     for (int processed = 0; processed < s.count;) {
@@ -532,7 +532,7 @@ __device__ __forceinline__ void small_wg(T *dest, const State<T> &s, const Ops &
     // ACK before overwriting TX for the next round (which has another peer).
     publish_wg(ops);
     if (is_thread_zero_in_block()) {
-      ops.publish_counter(credit_word(s, s.team_rank), 1, s.first_rank + incoming);
+      ops.add(credit_word(s, s.team_rank), 1, s.first_rank + incoming);
       ops.wait(credit_word(s, outgoing), 1);
       ops.drain(s.first_rank + incoming);
     }
@@ -553,7 +553,7 @@ __device__ __forceinline__ void exchange_ring_slice_wg(
     // A completed PUT alone did not suffice in the source wire-witness checks.
     ops.read_nbi(s.partial, s.rx, sizeof(long), right_pe);
     ops.drain(right_pe);
-    ops.publish_counter(ready_word(s, s.team_rank), epoch, right_pe);
+    ops.add(ready_word(s, s.team_rank), 1, right_pe);
     ops.wait(ready_word(s, left), epoch);
     ops.hdp(left_pe);
   }
@@ -597,7 +597,7 @@ __device__ __forceinline__ void pipeline_wg(T *dest, const State<T> &s, const Op
           static_cast<size_t>(target) * s.nreduce + offset, count, s.rx);
       publish_wg(ops);
       // All RX readers join before the left neighbor can refill this slot.
-      if (is_thread_zero_in_block()) ops.publish_counter(credit_word(s, s.team_rank), epoch, left_pe);
+      if (is_thread_zero_in_block()) ops.add(credit_word(s, s.team_rank), 1, left_pe);
       __syncthreads();
       last_sent = epoch;
     }
@@ -876,7 +876,7 @@ __device__ __noinline__ int GDAContext::hybrid_reduce_scatter_wg_nopxn(
   ActiveWFInfo rs_wf(ctx_id_, ThreadScope::wg);
   // Execution contract:
   // - join() and write_nbi_wg(): every lane in the invoking WG participates.
-  // - wait/wait_nonzero/drain/hdp/put_nbi/read_nbi/publish_counter: WG leader only.
+  // - wait/wait_nonzero/drain/hdp/put_nbi/read_nbi/add: WG leader only.
   // - flush_read_visibility/flush_legacy_put_visibility: WG leader only.
   // - complete_qp: distinct QP per lane; complete_ipc: WG leader only.
   // - fence(): orders the calling lane's stores; publish_wg calls it on all lanes.
@@ -989,12 +989,10 @@ __device__ __noinline__ int GDAContext::hybrid_reduce_scatter_wg_nopxn(
     __device__ __forceinline__ void write_nbi_wg(void *dst, const void *src, size_t bytes, int pe) const {
       ctx.internal_putmem_nbi_wg(dst, src, bytes, pe, qp(pe), wf);
     }
-    // Each inbox starts at zero after admission. Every ready/credit event
-    // increments once; ring epochs therefore match the cumulative count.
-    __device__ __forceinline__ void publish_counter(long *word, [[maybe_unused]] long value, int pe) const {
+    __device__ __forceinline__ void add(long *word, long delta, int pe) const {
       auto &q = ctx.qps[qp(pe)];
       auto [address, key] = q.get_raddr_info(word);
-      q.atomic_add(reinterpret_cast<void *>(address), key, 1, wf);
+      q.atomic_add(reinterpret_cast<void *>(address), key, delta, wf);
     }
   } ops{*this, team_obj, rs_wf};
   // QP count is a context construction invariant. Check before the team's
