@@ -13,6 +13,10 @@ if [[ "${1:-}" == dispatch ]]; then
 测试模式固定使用两个节点，每节点 8 张卡。打包模式使用一个节点，不申请卡。
 
 环境变量：
+  CPU_KERNEL_NUM        每个测试 worker 的 CPU 请求和上限（未设置时分别为 32 和 64）
+  TEST_MEMORY_REQUEST   每个测试 worker 的内存请求（默认 64Gi）
+  TEST_MEMORY_LIMIT     每个测试 worker 的内存上限（默认 192Gi）
+  TEST_RDMA_COUNT       每个测试 worker 的 RDMA 资源数（默认 1）
   MN_IMAGE              工作镜像
   MN_STAGE              本轮在共享存储上的暂存目录
   MN_LOG_DIR            调度器本地的日志目录
@@ -25,6 +29,7 @@ from http import HTTPStatus
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import ssl
 import sys
@@ -36,8 +41,6 @@ API = os.environ.get("KUBE_API", "https://kubernetes.default.svc")
 SA = "/var/run/secrets/kubernetes.io/serviceaccount"
 
 NS = os.environ.get("MN_NAMESPACE", "ci-multinode")
-# 下面三项与集群绑定，默认值是本集群（HYGON CI）的约定；换集群时在 workflow
-# 里用环境变量覆盖即可，不需要改代码。
 NODE_SELECTOR = json.loads(os.environ.get("MN_NODE_SELECTOR") or
                            '{"ci.hygon.cn/hcu-model": "bw1100", "ci.hygon.cn/hcu-health": "ok"}')
 HCU_RESOURCE = os.environ.get("MN_HCU_RESOURCE", "hygon.com/hcu")
@@ -46,6 +49,10 @@ MODE = os.environ.get("MN_MODE", "test")
 BUILD = MODE == "build"
 NODES = 1 if BUILD else 2
 CARDS = 0 if BUILD else 8
+CPU_KERNEL_NUM = os.environ.get("CPU_KERNEL_NUM", "").strip()
+MEMORY_REQUEST = os.environ.get("TEST_MEMORY_REQUEST", "").strip() or "64Gi"
+MEMORY_LIMIT = os.environ.get("TEST_MEMORY_LIMIT", "").strip() or "192Gi"
+RDMA_COUNT = os.environ.get("TEST_RDMA_COUNT", "").strip() or "1"
 IMAGE = os.environ.get("MN_IMAGE", "")
 STAGE = os.environ.get("MN_STAGE", "")
 TIMEOUT = int(os.environ.get("MN_TIMEOUT") or 3600)
@@ -119,12 +126,12 @@ def task(i):
                     "command": (["bash", f"{STAGE}/build_package.sh", "__ci_build"]
                                 if BUILD else ["bash", f"{STAGE}/test_cross_node.sh"]),
                     "resources": {
-                        "requests": {"cpu": "32", "memory": "64Gi",
+                        "requests": {"cpu": CPU_KERNEL_NUM or "32", "memory": MEMORY_REQUEST,
                                      HCU_RESOURCE: str(CARDS),
-                                     RDMA_RESOURCE: "1"},
-                        "limits": {"cpu": "64", "memory": "192Gi",
+                                     RDMA_RESOURCE: RDMA_COUNT},
+                        "limits": {"cpu": CPU_KERNEL_NUM or "64", "memory": MEMORY_LIMIT,
                                    HCU_RESOURCE: str(CARDS),
-                                   RDMA_RESOURCE: "1"},
+                                   RDMA_RESOURCE: RDMA_COUNT},
                     },
                     "volumeMounts": [
                         {"name": "ci-public", "mountPath": "/ci_public"},
@@ -268,6 +275,10 @@ def main():
         sys.exit("MN_IMAGE / MN_STAGE / MN_NAME 必须设置")
     if MODE not in ("build", "test"):
         sys.exit("MN_MODE 必须是 build 或 test")
+    if not BUILD:
+        for name, value in (("CPU_KERNEL_NUM", CPU_KERNEL_NUM or "32"), ("TEST_RDMA_COUNT", RDMA_COUNT)):
+            if not re.fullmatch(r"[1-9][0-9]*", value):
+                sys.exit(f"{name} 必须是正整数，当前值为 {value!r}")
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
     print(f"[dispatcher] job={NAME} nodes={NODES} cards/node={CARDS} image={IMAGE}", flush=True)
@@ -282,10 +293,7 @@ if __name__ == "__main__":
 PYTHON
 fi
 
-# 环境变量（由 dispatcher 注入）：
-#   NODE_RANK 本节点序号(0/1)   MN_NAME job 名
-#   MN_PACKAGE_DIR 上个 job 的出包目录   MN_STAGE 本轮共享暂存目录
-#   MN_SUITE standard|full       MN_CARDS 本 pod 申请的卡数
+
 : "${NODE_RANK:?}" "${MN_NAME:?}"
 : "${MN_STAGE:?}" "${MN_PACKAGE_DIR:?}" "${MY_POD_IP:?}"
 MN_SUITE="${MN_SUITE:-standard}"
