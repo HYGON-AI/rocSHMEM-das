@@ -10,6 +10,12 @@ largest raw Bandwidth is selected for each operation/backend/SIZE.
 """
 
 import argparse
+import base64
+import json
+import os
+import shutil
+import subprocess
+import tempfile
 import re
 from dataclasses import dataclass
 from itertools import product
@@ -40,6 +46,11 @@ RMA_DEVICE_ORDER = [
     "defaultctxput", "teamctxput", "defaultctxputnbi", "teamctxputnbi",
     "defaultctxget", "teamctxget", "defaultctxgetnbi", "teamctxgetnbi",
 ]
+AMO_ORDER = [
+    "amo_add", "amo_fadd", "amo_inc", "amo_finc", "amo_fetch", "amo_set",
+    "amo_swap", "amo_fcswap", "amo_and", "amo_fetchand",
+    "amo_or", "amo_fetchor", "amo_xor", "amo_fetchxor",
+]
 RMA_HOST_ORDER = ["putmem_on_stream", "getmem_on_stream"]
 
 
@@ -62,7 +73,6 @@ HOST_TO_COMPARISON = {
 
 
 HOST_OPERATIONS = {**HOST_TO_COMPARISON, **{op: op for op in RMA_HOST_ORDER}}
-ROCSHMEM_DEVICE_OPS = set(OP_ORDER + RMA_DEVICE_ORDER)
 
 
 DEVICE_RE = re.compile(r"\bdevice\s+\d+\s+\[[^\]]+\]\s+(.+?)\s*$", re.IGNORECASE)
@@ -74,6 +84,7 @@ class RocshmemPoint:
     algbw: Optional[float]
     busbw: Optional[float]
     source: str
+    latency: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -81,6 +92,7 @@ class RcclPoint:
     algbw: float
     busbw: float
     source: str
+    latency: Optional[float] = None
 
 
 def numeric_tokens(line: str):
@@ -100,6 +112,8 @@ def detect_device_types(roots: Iterable[Path]):
     """Return every distinct device type printed after the PCI address."""
     device_types = set()
     for root in roots:
+        if root is None:
+            continue
         for path in root.rglob("*.log"):
             try:
                 with path.open("r", encoding="utf-8", errors="replace") as stream:
@@ -117,6 +131,8 @@ def detect_device_types(roots: Iterable[Path]):
 def parse_rocshmem(root: Path, node: str, selected_w: Optional[int] = None,
                    selected_z: Optional[int] = None) -> Dict[Tuple[str, str, int], RocshmemPoint]:
     result: Dict[Tuple[str, str, int], RocshmemPoint] = {}
+    if root is None:
+        return result
     for path in root.rglob("*.log"):
         if path.name.endswith("_best.log") or ".retry." in path.name:
             continue
@@ -148,7 +164,7 @@ def parse_rocshmem(root: Path, node: str, selected_w: Optional[int] = None,
             point = RocshmemPoint(
                 float(parts[4]),
                 None if parts[5].lower() in ("na", "n/a") else float(parts[5]),
-                None if parts[6].lower() in ("na", "n/a") else float(parts[6]), str(path))
+                None if parts[6].lower() in ("na", "n/a") else float(parts[6]), str(path), float(parts[3]))
             key = (node, op, volume)
             old = result.get(key)
             if old is None or point.bandwidth > old.bandwidth:
@@ -163,6 +179,8 @@ def rccl_op_from_filename(path: Path) -> Optional[str]:
 
 def parse_rccl(root: Path, node: str, place: str) -> Dict[Tuple[str, str, int], RcclPoint]:
     result: Dict[Tuple[str, str, int], RcclPoint] = {}
+    if root is None:
+        return result
     test_re = re.compile(r"^(?:测试|Test)\s*[:：]\s*([\w.-]+)", re.IGNORECASE)
     for path in root.rglob("*.log"):
         # New format: one log per case and the file stem is the RCCL test name.
@@ -190,7 +208,7 @@ def parse_rccl(root: Path, node: str, place: str) -> Dict[Tuple[str, str, int], 
                 size = int(parts[0])
                 out_offset = 4 if len(parts) == 12 else 5
                 offset = out_offset if place == "out" else out_offset + 4
-                point = RcclPoint(float(parts[offset + 1]), float(parts[offset + 2]), str(path))
+                point = RcclPoint(float(parts[offset + 1]), float(parts[offset + 2]), str(path), float(parts[offset]))
             except (ValueError, IndexError):
                 continue
             if size <= 0:
@@ -231,31 +249,107 @@ def host_comparison_groups(points, host_ops, include_rccl=True):
     return groups
 
 
-def build_workbook(output, device_type, roc, rccl, minimum, maximum, device_groups=None, label_a="BASE", label_b="RCCL"):
+def collect_environment_reports(args):
+    """Collect distinct environment HTML files from the supplied log roots."""
+    new_roots = ((args.rccl_intra_dir, args.rccl_inter_dir) if args.compare_with == "rccl"
+                 else (args.baseline_intra_dir, args.baseline_inter_dir))
+    roots = (args.rocshmem_intra_dir, args.rocshmem_inter_dir, *new_roots)
+    reports = {}
+    for root in roots:
+        if root is None:
+            continue
+        for path in sorted(root.rglob("*.html")):
+            if path.name == "env_info.html" or path.name.startswith("env_info_"):
+                resolved = path.resolve()
+                reports.setdefault(resolved, {"path": resolved})
+    return list(reports.values())
+
+
+def write_environment_sheet(book, reports, header):
+    sheet = book.add_worksheet("EnvInfo")
+    sheet.write_row(0, 0, ["节点", "HTML 环境报告"], header)
+    sheet.set_column(0, 0, 20)
+    sheet.set_column(1, 1, 35)
+    sheet.freeze_panes(1, 0)
+    for row, report in enumerate(reports, 1):
+        path = report["path"]
+        node = path.stem[len("env_info_"):] if path.name != "env_info.html" else path.parent.name
+        for col, value in enumerate((node, path.name)):
+            sheet.write_string(row, col, value)
+
+
+def embed_environment_reports(workbook_path, reports):
+    """Embed files with Windows Excel, preserving the original workbook on failure."""
+    if os.name == "nt":
+        powershell = "powershell.exe"
+        windows_path = os.path.abspath
+    elif shutil.which("wslpath") and shutil.which("powershell.exe"):
+        powershell = "powershell.exe"
+
+        def windows_path(path):
+            return subprocess.check_output(
+                ["wslpath", "-w", os.path.abspath(path)], text=True
+            ).strip()
+    else:
+        raise RuntimeError("HTML attachments require Windows desktop Excel (Windows or WSL)")
+
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$data = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$excel = $null
+$book = $null
+try {
+    $excel = New-Object -ComObject Excel.Application
+    $excel.DisplayAlerts = $false
+    $excel.AutomationSecurity = 3
+    $book = $excel.Workbooks.Open($data.workbook, 0, $false)
+    $sheet = $book.Worksheets.Item('EnvInfo')
+    $missing = [Type]::Missing
+    foreach ($report in $data.reports) {
+        $cell = $sheet.Cells.Item([int]$report.row, 2)
+        $cell.EntireRow.RowHeight = 46
+        $object = $sheet.OLEObjects().Add(
+            $missing, $report.path, $false, $true, $missing, $missing,
+            $report.name, ($cell.Left + 4), ($cell.Top + 2), ($cell.Width - 8), 42)
+        if ($object.OLEType -ne 1) { throw "Report was not embedded: $($report.name)" }
+        $cell.ClearContents()
+    }
+    $book.Save()
+} finally {
+    if ($null -ne $book) { $book.Close($false) }
+    if ($null -ne $excel) { $excel.Quit() }
+}
+"""
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    workbook_dir = os.path.dirname(os.path.abspath(workbook_path))
+    with tempfile.NamedTemporaryFile(suffix=".xlsx", dir=workbook_dir, delete=False) as temp:
+        temp_path = temp.name
+    try:
+        shutil.copyfile(workbook_path, temp_path)
+        payload = {
+            "workbook": windows_path(temp_path),
+            "reports": [
+                {"row": row, "path": windows_path(os.path.join(directory, name)), "name": name}
+                for row, (directory, name) in enumerate(reports, 2)
+            ],
+        }
+        subprocess.run(
+            [powershell, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            input=json.dumps(payload), text=True, check=True,
+        )
+        os.replace(temp_path, workbook_path)
+    finally:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
+
+def build_workbook(output, device_type, roc, rccl, minimum, maximum, device_groups=None, label_a="BASE", label_b="RCCL", created_sheets=None, env_reports=None):
     if device_groups is None:
         device_groups = {"设备侧": {key: point for key, point in roc.items() if key[1] in OP_ORDER}}
     groups = {**host_comparison_groups(roc, HOST_TO_COMPARISON), **device_groups}
     return build_roc_comparison(output, device_type, groups, {name: rccl for name in groups},
-                                label_a, label_b, minimum, maximum, rccl_mode=True)
-
-
-def find_default_directory(keyword: str, current_dir: Path) -> Path:
-    candidates = sorted(
-        (path for path in current_dir.iterdir()
-         if path.is_dir() and keyword.casefold() in path.name.casefold()),
-        key=lambda path: path.name.casefold(),
-    )
-    if not candidates:
-        raise SystemExit(
-            f"No directory containing '{keyword}' was found under current directory: {current_dir}"
-        )
-    if len(candidates) > 1:
-        names = ", ".join(str(path) for path in candidates)
-        raise SystemExit(
-            f"Multiple directories containing '{keyword}' were found: {names}. "
-            "Please specify the corresponding directory argument explicitly."
-        )
-    return candidates[0]
+                                label_a, label_b, minimum, maximum, rccl_mode=True, created_sheets=created_sheets, env_reports=env_reports)
 
 
 def positive_int_list(value):
@@ -286,6 +380,8 @@ def load_comparison_groups(intra, inter, ws, zs, ops="coll"):
     if ops in ("rma", "all"):
         host_ops.update({op: op for op in RMA_HOST_ORDER})
         device_ops.update(RMA_DEVICE_ORDER)
+    if ops in ("amo", "all"):
+        device_ops.update(AMO_ORDER)
     groups = host_comparison_groups({}, host_ops, include_rccl=ops in ("coll", "all"))
     for w, z in product(ws or [None], zs or [None]):
         points = parse_rocshmem(intra, "intranode", w, z)
@@ -296,10 +392,27 @@ def load_comparison_groups(intra, inter, ws, zs, ops="coll"):
     return groups
 
 
-def build_roc_comparison(output, device_type, groups_a, groups_b, label_a, label_b, minimum, maximum, rccl_mode=False):
+def build_roc_comparison(output, device_type, groups_a, groups_b, label_a, label_b, minimum, maximum, rccl_mode=False, created_sheets=None, env_reports=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     total = 0
-    width = 6 if rccl_mode else 7
+    width = 8 if rccl_mode else 9
+    if rccl_mode:
+        # Only matched rocSHMEM groups create sheets; keep RCCL reference sizes within them.
+        matched_groups = {}
+        skipped_groups = []
+        for name, points in groups_a.items():
+            if any(op in OP_ORDER and size >= minimum
+                   and (maximum is None or size <= maximum)
+                   for _, op, size in points):
+                matched_groups[name] = points
+            else:
+                skipped_groups.append(name)
+        if skipped_groups:
+            print("Skip sheets: no rocSHMEM data matches the selected filters.")
+            print(f"  Sheets: {', '.join(skipped_groups)}")
+        groups_a = matched_groups
+        if not groups_a:
+            raise SystemExit("No rocSHMEM collective rows match the selected W/Z and volume range")
     with xlsxwriter.Workbook(str(output)) as book:
         border = {"border": 1, "border_color": "#AEBBC5", "font_color": "#263238", "valign": "vcenter"}
         def header(bg, fg="#263238"):
@@ -314,7 +427,13 @@ def build_roc_comparison(output, device_type, groups_a, groups_b, label_a, label
         book.set_properties({"title": f"{label_a} vs {label_b}", "company": "Hygon"})
         for name, a in groups_a.items():
             b = groups_b.get(name, {})
+            if rccl_mode:
+                base_ops = {op for _, op, size in a
+                            if size >= minimum and (maximum is None or size <= maximum)}
+                b = {key: point for key, point in b.items() if key[1] in base_ops}
             sheet = book.add_worksheet(name)
+            if created_sheets is not None:
+                created_sheets.append(name)
             sheet.hide_gridlines(2)
             sheet.freeze_panes(3, 2)
             sheet.set_zoom(85)
@@ -326,31 +445,37 @@ def build_roc_comparison(output, device_type, groups_a, groups_b, label_a, label
             sheet.write(2, 1, "Volume (bytes)", col_head)
             for offset, node, fmt in ((2, "IntraNode", intra), (2 + width, "InterNode", inter)):
                 sheet.merge_range(0, offset, 0, offset + width - 1, node, fmt)
-                sheet.merge_range(1, offset, 1, offset + 2, label_a, base_head)
-                sheet.merge_range(1, offset + 3, 1, offset + width - 2, label_b, new_head)
+                sheet.merge_range(1, offset, 1, offset + 3, label_a, base_head)
+                sheet.merge_range(1, offset + 4, 1, offset + width - 2, label_b, new_head)
                 sheet.write(1, offset + width - 1, "RCCL/BASE - 1" if rccl_mode else "NEW/BASE - 1", col_head)
-                metrics = ["Bandwidth", "AlgBwAlignRccl", "BusBwAlignRccl"]
-                headers = metrics + (["algbw", "busbw"] if rccl_mode else metrics) + ["Bandwidth change"]
+                metrics = ["Latency (us)", "Bandwidth", "AlgBwAlignRccl", "BusBwAlignRccl"]
+                headers = metrics + (["Latency (us)", "algbw", "busbw"] if rccl_mode else metrics) + ["Bandwidth change"]
                 for i, value in enumerate(headers):
-                    sheet.write(2, offset + i, value, base_head if i < 3 else new_head if i < width - 1 else col_head)
+                    sheet.write(2, offset + i, value, base_head if i < 4 else new_head if i < width - 1 else col_head)
                 sheet.write_comment(2, offset + width - 1, "RCCL.algbw / BASE.AlgBwAlignRccl - 1" if rccl_mode else "NEW.Bandwidth / BASE.Bandwidth - 1")
             for row, height in ((0, 26), (1, 24), (2, 42)):
                 sheet.set_row(row, height)
             row = 3
-            for op in (OP_ORDER if rccl_mode else OP_ORDER + RMA_DEVICE_ORDER + RMA_HOST_ORDER):
+            for op in (OP_ORDER if rccl_mode else OP_ORDER + RMA_DEVICE_ORDER + RMA_HOST_ORDER + AMO_ORDER):
                 start = row
                 for size in sizes_for_op(op, a, b, minimum, maximum):
                     sheet.write_number(row, 1, size, size_fmt)
                     for offset, node in ((2, "intranode"), (2 + width, "internode")):
                         pa, pb = a.get((node, op, size)), b.get((node, op, size))
-                        for i, metric in enumerate(("bandwidth", "algbw", "busbw")):
+                        for i, metric in enumerate(("latency", "bandwidth", "algbw", "busbw")):
                             write_number(sheet, row, offset + i, getattr(pa, metric) if pa else None, base_num)
-                        for i, metric in enumerate(("algbw", "busbw") if rccl_mode else ("bandwidth", "algbw", "busbw")):
-                            write_number(sheet, row, offset + 3 + i, getattr(pb, metric) if pb else None, new_num)
+                        for i, metric in enumerate(("latency", "algbw", "busbw") if rccl_mode else ("latency", "bandwidth", "algbw", "busbw")):
+                            write_number(sheet, row, offset + 4 + i, getattr(pb, metric) if pb else None, new_num)
                         denominator = (pa.algbw if rccl_mode else pa.bandwidth) if pa else None
                         numerator = (pb.algbw if rccl_mode else pb.bandwidth) if pb else None
                         delta = numerator / denominator - 1 if numerator is not None and denominator not in (None, 0) else None
-                        write_number(sheet, row, offset + width - 1, delta, percent)
+                        change_col = offset + width - 1
+                        if numerator is not None and denominator == 0:
+                            sheet.write_string(row, change_col, "N/A", percent)
+                            sheet.write_comment(row, change_col,
+                                                "Baseline bandwidth is zero; percentage change is undefined.")
+                        else:
+                            write_number(sheet, row, change_col, delta, percent)
                     row += 1
                 if row - start == 1:
                     sheet.write(start, 0, DISPLAY_NAMES.get(op, op), text)
@@ -361,12 +486,43 @@ def build_roc_comparison(output, device_type, groups_a, groups_b, label_a, label
             sheet.fit_to_pages(1, 0)
             sheet.set_margins(0.25, 0.25, 0.5, 0.5)
             total += row - 3
+        if env_reports:
+            write_environment_sheet(book, env_reports, col_head)
+            if created_sheets is not None:
+                created_sheets.append("EnvInfo")
+    if env_reports:
+        try:
+            embed_environment_reports(output, [(str(report["path"].parent), report["path"].name)
+                                               for report in env_reports])
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            raise SystemExit(f"HTML attachment embedding failed; the original workbook was preserved: {exc}")
+        print(f"Environment reports: {len(env_reports)} HTML attachments in EnvInfo")
     return total
+
+
+def print_comparison_summary(args, device_type, created_sheets, rows, base_points, new_points):
+    """Use the same terminal summary for both comparison modes."""
+    host_sheets = [name for name in created_sheets if name.startswith("主机侧")]
+    device_sheets = [name for name in created_sheets if name not in host_sheets and name != "EnvInfo"]
+    w_values = ','.join(map(str, args.rocshmem_w)) if args.rocshmem_w else '*'
+    z_values = ','.join(map(str, args.rocshmem_z)) if args.rocshmem_z else '*'
+    print()
+    print(f"Comparison: {args.label_a} (rocshmem) vs {args.label_b} ({args.compare_with})")
+    print(f"Operations: {args.ops}")
+    print(f"Device type: {device_type}")
+    print(f"W/Z filters: w={w_values}; z={z_values} (rocSHMEM device-side only; host-side unfiltered)")
+    print(f"Parsed points: BASE={base_points}; NEW={new_points}")
+    print(f"Host sheets: {', '.join(host_sheets) or '(none)'}")
+    print(f"Device sheets: {', '.join(device_sheets) or '(none)'}")
+    if "EnvInfo" in created_sheets:
+        print("Environment sheet: EnvInfo")
+    print(f"Comparison rows: {rows}")
+    print(f"Output: {args.output.resolve()}")
 
 
 def run_roc_comparison(args):
     for path in (args.baseline_intra_dir, args.baseline_inter_dir):
-        if not path.is_dir():
+        if path is not None and not path.is_dir():
             raise SystemExit(f"B-group directory not found: {path}")
     a = load_comparison_groups(args.rocshmem_intra_dir, args.rocshmem_inter_dir, args.rocshmem_w, args.rocshmem_z, args.ops)
     b = load_comparison_groups(args.baseline_intra_dir, args.baseline_inter_dir, args.rocshmem_w, args.rocshmem_z, args.ops)
@@ -374,49 +530,45 @@ def run_roc_comparison(args):
         if not any(groups.values()):
             raise SystemExit(f"No {args.ops} rocSHMEM measurement rows parsed for {label}")
     devices = detect_device_types((args.rocshmem_intra_dir, args.rocshmem_inter_dir, args.baseline_intra_dir, args.baseline_inter_dir))
-    rows = build_roc_comparison(args.output, args.device_type or ', '.join(devices) or 'Unknown device', a, b, args.label_a, args.label_b, args.min_size, args.max_size)
-    print(f"Operations: {args.ops}")
-    print(f"Comparison: {args.label_a} (A) vs {args.label_b} (B); bandwidth change = B/A - 1")
-    print(f"Sheets: {', '.join(a)}; comparison rows: {rows}")
-    print(f"Output: {args.output.resolve()}")
+    created_sheets = []
+    rows = build_roc_comparison(args.output, args.device_type or ', '.join(devices) or 'Unknown device', a, b, args.label_a, args.label_b, args.min_size, args.max_size, created_sheets=created_sheets, env_reports=collect_environment_reports(args))
+    print_comparison_summary(args, args.device_type or ', '.join(devices) or 'Unknown device',
+                             created_sheets, rows, sum(map(len, a.values())), sum(map(len, b.values())))
+
+
+def optional_log_directory(value):
+    # Path("") means the current directory, so normalize before constructing it.
+    return None if value == "" or value == "-" else Path(value)
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Compare BASE with NEW. BASE must be rocSHMEM; RCCL is allowed only as NEW. Directory pairs are INTRA then INTER.",
+    parser = argparse.ArgumentParser(allow_abbrev=False, description="Compare BASE with NEW. BASE must be rocSHMEM; RCCL is allowed only as NEW. Directory pairs are INTRA then INTER.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        usage="%(prog)s --base INTRA INTER --new INTRA INTER [--vs {rocshmem,rccl}] [--ops {coll,rma,all}] [--labels BASE_NAME NEW_NAME]\n       [--wgs N[,N...]] [--threads N[,N...]] [--rccl-placement {out,in}]\n       [--min-volume BYTES] [--max-volume BYTES] [--device-type NAME] [-o OUTPUT] [-h]",
+        usage="%(prog)s --base INTRA INTER --new INTRA INTER [--vs {rocshmem,rccl}] [--ops {coll,rma,amo,all}] [--labels BASE_NAME NEW_NAME]\n       [--wgs N[,N...]] [--threads N[,N...]] [--rccl-placement {out,in}]\n       [--min-volume BYTES] [--max-volume BYTES] [--device-type NAME] [-o OUTPUT] [-h]",
         epilog=(
             "Examples:\n"
             "  %(prog)s --base old/IPC old/GDA --new new/IPC new/GDA\n"
             "  %(prog)s --base roc/IPC roc/GDA --new rccl/intra rccl/inter --vs rccl\n"
+            '  %(prog)s --base old/IPC - --new new/IPC -\n'
+            '  %(prog)s --base "" old/GDA --new "" new/GDA\n'
             "\n"
             "Notes:\n"
-            "  - --base and --new are required; bracketed options are optional.\n"
+            "  - --base and --new are required; each needs at least one directory.\n"
+            "  - Use - or an empty string for a missing INTRA/INTER side; it stays blank.\n"
             "  - BASE supports rocSHMEM only; RCCL or mixed inputs are rejected.\n"
-            "  - --ops coll is the default; rma selects one-sided operations; all selects both.\n"
-            "  - all lists collectives first; RCCL comparisons support coll only.\n"
-            "  - Legacy directory options remain accepted but are hidden from help."
+            "  - --ops coll is the default; rma selects one-sided operations; amo selects atomics; all selects all three.\n"
+            "  - all lists COLL, RMA, then AMO; RCCL comparisons support coll only.\n"
+            "  - Environment HTML reports are embedded in a final EnvInfo sheet when present.\n"
+            "    Embedding requires Windows desktop Excel (Windows or WSL); no reports means no EnvInfo sheet.\n"
         ))
     inputs = parser.add_argument_group("Required inputs (--base and --new; directory order: INTRA INTER)")
     tuning = parser.add_argument_group("Device-side tuning (host-side ignores these filters)")
     report = parser.add_argument_group("Report options")
-    legacy = parser.add_argument_group("Legacy individual directories (compatible with earlier commands)")
-    report.add_argument("--ops", type=str.lower, choices=("coll", "rma", "all"), default="coll", help="Operations: coll=collectives (default), rma=one-sided, all=both; RCCL supports coll only")
-    report.add_argument("--vs", dest="compare_with", choices=("rccl", "rocshmem"), help="NEW data type: rocshmem (default) or rccl; BASE supports rocSHMEM only")
-    inputs.add_argument("--base", dest="a", nargs=2, type=Path, metavar=("INTRA", "INTER"), help="BASE directories: intra-node then inter-node; rocSHMEM only; RCCL input is rejected")
-    inputs.add_argument("--new", dest="b", nargs=2, type=Path, metavar=("INTRA", "INTER"), help="NEW directories: intra-node then inter-node; parsed using --vs (default: rocshmem)")
-    legacy.add_argument("--rccl", "-r", dest="r", nargs=2, type=Path, metavar=("INTRA", "INTER"), help=argparse.SUPPRESS)
+    report.add_argument("--ops", type=str.lower, choices=("coll", "rma", "amo", "all"), default="coll", help="Operations: coll=collectives (default), rma=one-sided, amo=atomics, all=all three; RCCL supports coll only")
+    report.add_argument("--vs", dest="compare_with", choices=("rccl", "rocshmem"), default="rocshmem", help="NEW data type: rocshmem (default) or rccl; BASE supports rocSHMEM only")
+    inputs.add_argument("--base", dest="base", required=True, nargs=2, type=optional_log_directory, metavar=("INTRA", "INTER"), help='BASE directories: INTRA then INTER; use "" or - to skip either side; at least one directory is required; rocSHMEM only')
+    inputs.add_argument("--new", dest="new", required=True, nargs=2, type=optional_log_directory, metavar=("INTRA", "INTER"), help='NEW directories: INTRA then INTER; use "" or - to skip either side; at least one directory is required; type selected by --vs')
     report.add_argument("--labels", nargs=2, metavar=("BASE_NAME", "NEW_NAME"), help="Optional BASE/NEW display names (RCCL mode: BASE/RCCL)")
-    legacy.add_argument("--baseline-intra-dir", type=Path, help=argparse.SUPPRESS)
-    legacy.add_argument("--baseline-inter-dir", type=Path, help=argparse.SUPPRESS)
-    report.add_argument("--label-a", default=None, help=argparse.SUPPRESS)
-    report.add_argument("--label-b", default=None, help=argparse.SUPPRESS)
-    legacy.add_argument("--rocshmem-intra-dir", type=Path, help=argparse.SUPPRESS)
-    legacy.add_argument("--rocshmem-inter-dir", type=Path, help=argparse.SUPPRESS)
-    legacy.add_argument("--rccl-intra-dir", type=Path,
-                        help=argparse.SUPPRESS)
-    legacy.add_argument("--rccl-inter-dir", type=Path,
-                        help=argparse.SUPPRESS)
     tuning.add_argument("--wgs", dest="rocshmem_w", metavar="N[,N...]", type=positive_int_list, help="Device-side workgroup counts (filename w), e.g. 16,32; one sheet per W/Z combination; ignored by host-side cases")
     tuning.add_argument("--threads", dest="rocshmem_z", metavar="N[,N...]", type=positive_int_list, help="Device-side threads per workgroup (filename z), e.g. 128,256; ignored by host-side cases; omitted values are unrestricted")
     report.add_argument("-o", "--output", type=Path, default=None, help="Output file name; .xlsx is added automatically when omitted")
@@ -424,57 +576,34 @@ def parse_args():
     report.add_argument("--rccl-placement", dest="rccl_place", choices=("out", "in"), default="out", help="RCCL result columns (default: out-of-place)")
     report.add_argument("--min-volume", dest="min_size", metavar="BYTES", type=int, default=256, help="Minimum volume in bytes (default: 256)")
     report.add_argument("--max-volume", dest="max_size", metavar="BYTES", type=int, help="Maximum volume in bytes (default: unlimited)")
-    # Hidden aliases preserve old commands without cluttering usage.
-    parser.add_argument("--with", "--compare-with", dest="compare_with", choices=("rccl", "rocshmem"), default=argparse.SUPPRESS, help=argparse.SUPPRESS)
-    parser.add_argument("--rocshmem-a", "-a", dest="a", nargs=2, type=Path, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
-    parser.add_argument("--rocshmem-b", "-b", dest="b", nargs=2, type=Path, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
-    parser.add_argument("--w", "--rocshmem-w", dest="rocshmem_w", type=positive_int_list, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
-    parser.add_argument("--z", "--rocshmem-z", dest="rocshmem_z", type=positive_int_list, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
-    parser.add_argument("--rccl-place", dest="rccl_place", choices=("out", "in"), default=argparse.SUPPRESS, help=argparse.SUPPRESS)
-    parser.add_argument("--min-size", dest="min_size", type=int, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
-    parser.add_argument("--max-size", dest="max_size", type=int, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    # Resolve the NEW role only after choosing its parser.
-    has_rccl = args.r is not None or args.rccl_intra_dir is not None or args.rccl_inter_dir is not None
-    args.compare_with = args.compare_with or ("rccl" if has_rccl else "rocshmem")
-    for option, fields in (("a", ("rocshmem_intra_dir", "rocshmem_inter_dir")),
-                           ("b", ("rccl_intra_dir", "rccl_inter_dir") if args.compare_with == "rccl" else ("baseline_intra_dir", "baseline_inter_dir")),
-                           ("r", ("rccl_intra_dir", "rccl_inter_dir"))):
-        pair = getattr(args, option)
-        if pair is not None:
-            for field, value in zip(fields, pair):
-                old = getattr(args, field)
-                if old is not None and old != value:
-                    parser.error(f"{dict(a='--base', b='--new', r='--rccl')[option]} conflicts with --{field.replace('_', '-')}")
-                setattr(args, field, value)
-    if args.rocshmem_intra_dir is None or args.rocshmem_inter_dir is None:
-        parser.error("--base INTRA INTER is required (or both legacy rocSHMEM directory options)")
+    if all(path is None for path in args.base):
+        parser.error("--base requires at least one log directory; use - for the missing side")
+    if all(path is None for path in args.new):
+        parser.error("--new requires at least one log directory; use - for the missing side")
     if args.compare_with == "rccl" and args.ops != "coll":
-        parser.error("--vs rccl supports --ops coll only; rma/all require rocSHMEM vs rocSHMEM")
-    if args.labels:
-        if args.label_a is not None or args.label_b is not None:
-            parser.error("Use --labels or --label-a/--label-b, not both")
-        args.label_a, args.label_b = args.labels
-    args.label_a = args.label_a or "BASE"
-    args.label_b = args.label_b or ("RCCL" if args.compare_with == "rccl" else "NEW")
-    required = ("baseline_intra_dir", "baseline_inter_dir") if args.compare_with == "rocshmem" else ("rccl_intra_dir", "rccl_inter_dir")
-    for field in required:
-        if getattr(args, field) is None:
-            parser.error(f"--new INTRA INTER is required (NEW type: {args.compare_with}); legacy individual directory options are also accepted")
-    if args.compare_with == "rccl" and (args.baseline_intra_dir or args.baseline_inter_dir):
-        parser.error("Baseline directories require --vs rocshmem")
-    if args.compare_with == "rocshmem" and (args.rccl_intra_dir or args.rccl_inter_dir):
-        parser.error("RCCL directories are only valid with --vs rccl")
+        parser.error("--vs rccl supports --ops coll only; rma/amo/all require rocSHMEM vs rocSHMEM")
+    args.rocshmem_intra_dir, args.rocshmem_inter_dir = args.base
+    args.baseline_intra_dir = args.baseline_inter_dir = None
+    args.rccl_intra_dir = args.rccl_inter_dir = None
+    if args.compare_with == "rccl":
+        args.rccl_intra_dir, args.rccl_inter_dir = args.new
+    else:
+        args.baseline_intra_dir, args.baseline_inter_dir = args.new
+    args.label_a, args.label_b = args.labels or ("BASE", "RCCL" if args.compare_with == "rccl" else "NEW")
     if args.min_size < 0 or (args.max_size is not None and args.max_size < args.min_size):
         parser.error("Require 0 <= min-volume <= max-volume")
     args.output = args.output or Path(f"rocshmem_vs_{args.compare_with}")
     return args
 
 
+
 def reject_rccl_base(roots):
     """Reject RCCL inputs by the rccl-tests banner, with legacy filename/header fallbacks."""
     seen = set()
     for root in roots:
+        if root is None:
+            continue
         for path in root.rglob("*.log"):
             resolved = path.resolve()
             if resolved in seen:
@@ -515,20 +644,17 @@ def main():
     args = parse_args()
     if args.output.suffix.lower() != ".xlsx":
         args.output = args.output.with_name(args.output.name + ".xlsx")
-    current_dir = Path.cwd()
-    args.rocshmem_intra_dir = args.rocshmem_intra_dir or find_default_directory("IPC", current_dir)
-    args.rocshmem_inter_dir = args.rocshmem_inter_dir or find_default_directory("GDA", current_dir)
-    if not args.rocshmem_intra_dir.is_dir():
+    if args.rocshmem_intra_dir is not None and not args.rocshmem_intra_dir.is_dir():
         raise SystemExit(f"Intra-node rocSHMEM directory not found: {args.rocshmem_intra_dir}")
-    if not args.rocshmem_inter_dir.is_dir():
+    if args.rocshmem_inter_dir is not None and not args.rocshmem_inter_dir.is_dir():
         raise SystemExit(f"Inter-node rocSHMEM directory not found: {args.rocshmem_inter_dir}")
     reject_rccl_base((args.rocshmem_intra_dir, args.rocshmem_inter_dir))
     if args.compare_with == "rocshmem":
         run_roc_comparison(args)
         return
-    if not args.rccl_intra_dir.is_dir():
+    if args.rccl_intra_dir is not None and not args.rccl_intra_dir.is_dir():
         raise SystemExit(f"Intra-node RCCL directory not found: {args.rccl_intra_dir}")
-    if not args.rccl_inter_dir.is_dir():
+    if args.rccl_inter_dir is not None and not args.rccl_inter_dir.is_dir():
         raise SystemExit(f"Inter-node RCCL directory not found: {args.rccl_inter_dir}")
     device_groups = {}
     roc = {}
@@ -549,16 +675,10 @@ def main():
         args.rccl_intra_dir, args.rccl_inter_dir,
     ))
     device_type = args.device_type or ", ".join(device_types) or "Unknown device"
-    rows = build_workbook(args.output, device_type, roc, rccl, args.min_size, args.max_size, device_groups=device_groups, label_a=args.label_a, label_b=args.label_b)
-    print(f"rocSHMEM points: {len(roc)}")
-    print(f"RCCL points: {len(rccl)}")
-    print(f"device types: {', '.join(device_types) if device_types else '(not found)'}")
-    print(f"rocSHMEM device-side W/Z filter (host-side on-stream unfiltered): w={args.rocshmem_w or '*'}, z={args.rocshmem_z or '*'}")
-    print(f"device-side sheets: {', '.join(device_groups)}")
-    print(f"comparison rows: {rows}")
-    print(f"output: {args.output.resolve()}")
+    created_sheets = []
+    rows = build_workbook(args.output, device_type, roc, rccl, args.min_size, args.max_size, device_groups=device_groups, label_a=args.label_a, label_b=args.label_b, created_sheets=created_sheets, env_reports=collect_environment_reports(args))
+    print_comparison_summary(args, device_type, created_sheets, rows, len(roc), len(rccl))
 
 
 if __name__ == "__main__":
     main()
-

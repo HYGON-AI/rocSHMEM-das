@@ -10,8 +10,24 @@
 
 namespace rocshmem {
 
+// Notify the local proxy, then wait for its release. Caller must be a non-proxy PE.
+__device__ inline void GDAContext::internal_proxy_arrive_and_wait(
+    int pe, int local_proxy, int64_t *p_sync, ActiveWFInfo &wf_info,
+    int64_t epoch, int qp_offset) {
+
+  // Reserve slot 0 for release on both sender and receiver; the proxy has no self-arrival.
+  const int arrival_slot = pe == 0 ? local_proxy : pe;
+  p_sync[arrival_slot] = epoch;
+  __threadfence_system();
+  internal_putmem(&p_sync[arrival_slot], &p_sync[arrival_slot], sizeof(epoch), local_proxy,
+                  qp_offset + local_proxy, wf_info);
+  p_sync[arrival_slot] = ROCSHMEM_SYNC_VALUE;
+  wait_until(&p_sync[0], ROCSHMEM_CMP_EQ, epoch);
+  p_sync[0] = ROCSHMEM_SYNC_VALUE;
+}
+
 /**
- * @brief Synchronize WORLD PEs through one same-NIC proxy per IPC domain.
+ * @brief Synchronize WORLD PEs through one policy-compatible proxy per IPC domain.
  *
  * @param pe Calling world PE.
  * @param PE_size WORLD team size.
@@ -23,6 +39,7 @@ namespace rocshmem {
 __device__ void GDAContext::internal_world_proxy_sync_thread(int pe, [[maybe_unused]] int PE_size, int64_t *pSync,
                                                              ActiveWFInfo &wf_info, int64_t epoch, int proxy_qp_row) {
   const int local_pe_count = constmem.ipc_shm_size;
+
   // BuildWorldNicLayout enables the NIC layout only when every PE owns one
   // selected NIC, so every QP row on that PE reaches the same fabric. In
   // that validated case concurrent workgroups may use separate QP rows;
@@ -33,47 +50,46 @@ __device__ void GDAContext::internal_world_proxy_sync_thread(int pe, [[maybe_unu
                                                                 : static_cast<int>(blockIdx.x) % num_qps_per_pe;
   const int qp_row_offset = qp_row * constmem.num_pes;
 
-  // Eligibility guarantees that the first PE owns the selected NIC route.
-  // Arbitrary-team proxies are not necessarily first PEs.
-  const int local_proxy_pe = constmem.ipc_first_pe;
+  const int local_proxy_pe = proxy::GetValidatedDomainProxy(nullptr, constmem.ipc_first_pe);
+  const int root_proxy_pe = constmem.world_proxy_sync_pes[0];
   const int64_t arrived = epoch;
 
   if (pe != local_proxy_pe) {
-    // RDMA sources must live in the registered symmetric heap, not a GPU
-    // thread's private stack. The same pSync slot also works for IPC puts.
-    pSync[pe] = arrived;
-    __threadfence_system();
-    internal_putmem(&pSync[pe], &pSync[pe], sizeof(arrived), local_proxy_pe, qp_row_offset + local_proxy_pe, wf_info);
-    pSync[pe] = ROCSHMEM_SYNC_VALUE;
-    wait_until(&pSync[0], ROCSHMEM_CMP_EQ, arrived);
-    pSync[0] = ROCSHMEM_SYNC_VALUE;
+    internal_proxy_arrive_and_wait(pe, local_proxy_pe, pSync, wf_info, arrived, qp_row_offset);
   } else {
+
     // Stage 1: collect all local participants before an IPC domain reports ready.
-    for (int local_pe = local_proxy_pe + 1; local_pe < local_proxy_pe + local_pe_count; local_pe++) {
-      wait_until(&pSync[local_pe], ROCSHMEM_CMP_EQ, arrived);
-      pSync[local_pe] = ROCSHMEM_SYNC_VALUE;
+    for (int local_pe = constmem.ipc_first_pe; local_pe < constmem.ipc_first_pe + local_pe_count; local_pe++) {
+      if (local_pe == local_proxy_pe) continue;
+      const int arrival_slot = local_pe == 0 ? local_proxy_pe : local_pe;
+      wait_until(&pSync[arrival_slot], ROCSHMEM_CMP_EQ, arrived);
+      pSync[arrival_slot] = ROCSHMEM_SYNC_VALUE;
     }
+
     __threadfence_system();
 
-    if (local_proxy_pe != 0) {
-      // Stage 2: only proxies with matching NICs exchange signals between IPC domains.
+    if (local_proxy_pe != root_proxy_pe) {
+
+      // Stage 2: only proxies with compatible NICs exchange signals between IPC domains.
       pSync[local_proxy_pe] = arrived;
       __threadfence_system();
-      internal_putmem(&pSync[local_proxy_pe], &pSync[local_proxy_pe], sizeof(arrived), 0, qp_row_offset, wf_info);
+      internal_putmem(&pSync[local_proxy_pe], &pSync[local_proxy_pe], sizeof(arrived), root_proxy_pe, qp_row_offset + root_proxy_pe, wf_info);
       pSync[local_proxy_pe] = ROCSHMEM_SYNC_VALUE;
       wait_until(&pSync[0], ROCSHMEM_CMP_EQ, arrived);
       pSync[0] = ROCSHMEM_SYNC_VALUE;
     } else {
       for (int ipc_domain = 1; ipc_domain < constmem.world_proxy_ipc_domain_count; ipc_domain++) {
-        const int remote_proxy_pe = constmem.world_proxy_ipc_domain_first_pes[ipc_domain];
+        const int remote_proxy_pe = constmem.world_proxy_sync_pes[ipc_domain];
         wait_until(&pSync[remote_proxy_pe], ROCSHMEM_CMP_EQ, arrived);
         pSync[remote_proxy_pe] = ROCSHMEM_SYNC_VALUE;
       }
+
       __threadfence_system();
       pSync[0] = arrived;
       __threadfence_system();
+
       for (int ipc_domain = 1; ipc_domain < constmem.world_proxy_ipc_domain_count; ipc_domain++) {
-        const int remote_proxy_pe = constmem.world_proxy_ipc_domain_first_pes[ipc_domain];
+        const int remote_proxy_pe = constmem.world_proxy_sync_pes[ipc_domain];
         internal_putmem(&pSync[0], &pSync[0], sizeof(arrived), remote_proxy_pe, qp_row_offset + remote_proxy_pe,
                         wf_info);
       }
@@ -81,24 +97,31 @@ __device__ void GDAContext::internal_world_proxy_sync_thread(int pe, [[maybe_unu
 
     pSync[0] = arrived;
     __threadfence_system();
+
     // Stage 3: release all local participants through IPC.
-    for (int local_pe = local_proxy_pe + 1; local_pe < local_proxy_pe + local_pe_count; local_pe++) {
+    for (int local_pe = constmem.ipc_first_pe; local_pe < constmem.ipc_first_pe + local_pe_count; local_pe++) {
+      if (local_pe == local_proxy_pe) continue;
       internal_putmem(&pSync[0], &pSync[0], sizeof(arrived), local_pe, qp_row_offset + local_pe, wf_info);
     }
+
     pSync[0] = ROCSHMEM_SYNC_VALUE;
   }
+
   __threadfence_system();
 }
 
 __device__ __noinline__ void GDAContext::internal_world_proxy_sync_wg(int pe, [[maybe_unused]] int PE_size,
                                                                       int64_t *pSync, ActiveWFInfo &wf_info,
                                                                       int64_t epoch, int proxy_qp_row) {
+
   // Every producer must publish its writes before the leader signals arrival.
   __threadfence_system();
   __syncthreads();
+
   if (is_thread_zero_in_block()) {
     internal_world_proxy_sync_thread(pe, PE_size, pSync, wf_info, epoch, proxy_qp_row);
   }
+
   __threadfence_system();
   __syncthreads();
 }
@@ -114,12 +137,14 @@ __device__ __noinline__ void GDAContext::internal_world_proxy_sync_wg(int pe, [[
 __device__ void GDAContext::internal_team_proxy_sync_thread(GDATeam *team_obj, int64_t *pSync, ActiveWFInfo &wf_info,
                                                             int64_t epoch) {
   int local_ipc_domain = -1;
+
   for (int ipc_domain = 0; ipc_domain < team_obj->in_team_proxy_ipc_domain_count; ipc_domain++) {
     if (team_obj->in_team_proxy_ipc_domain_first_pes[ipc_domain] == constmem.ipc_first_pe) {
       local_ipc_domain = ipc_domain;
       break;
     }
   }
+
   assert(local_ipc_domain >= 0);
 
   const int my_pe = constmem.my_pe;
@@ -131,21 +156,20 @@ __device__ void GDAContext::internal_team_proxy_sync_thread(GDATeam *team_obj, i
   const int qp_offset = qp_row * constmem.num_pes;
 
   if (my_pe != local_proxy) {
-    pSync[my_pe] = epoch;
-    __threadfence_system();
-    internal_putmem(&pSync[my_pe], &pSync[my_pe], sizeof(epoch), local_proxy, qp_offset + local_proxy, wf_info);
-    pSync[my_pe] = ROCSHMEM_SYNC_VALUE;
-    wait_until(&pSync[0], ROCSHMEM_CMP_EQ, epoch);
-    pSync[0] = ROCSHMEM_SYNC_VALUE;
+    internal_proxy_arrive_and_wait(my_pe, local_proxy, pSync, wf_info, epoch, qp_offset);
   } else {
     for (int rank = 0; rank < team_obj->num_pes; rank++) {
       const int member = team_obj->get_pe_in_world(rank);
+
       if (member == local_proxy || member < ipc_domain_first_pe || member >= ipc_domain_end_pe) {
         continue;
       }
-      wait_until(&pSync[member], ROCSHMEM_CMP_EQ, epoch);
-      pSync[member] = ROCSHMEM_SYNC_VALUE;
+
+      const int arrival_slot = member == 0 ? local_proxy : member;
+      wait_until(&pSync[arrival_slot], ROCSHMEM_CMP_EQ, epoch);
+      pSync[arrival_slot] = ROCSHMEM_SYNC_VALUE;
     }
+
     __threadfence_system();
 
     if (local_proxy != root_proxy) {
@@ -162,8 +186,10 @@ __device__ void GDAContext::internal_team_proxy_sync_thread(GDATeam *team_obj, i
         wait_until(&pSync[proxy_pe], ROCSHMEM_CMP_EQ, epoch);
         pSync[proxy_pe] = ROCSHMEM_SYNC_VALUE;
       }
+
       pSync[0] = epoch;
       __threadfence_system();
+
       for (int ipc_domain = 1; ipc_domain < team_obj->in_team_proxy_ipc_domain_count; ipc_domain++) {
         const int proxy_pe = team_obj->in_team_proxy_pes[ipc_domain];
         internal_putmem(&pSync[0], &pSync[0], sizeof(epoch), proxy_pe, qp_offset + proxy_pe, wf_info);
@@ -172,26 +198,34 @@ __device__ void GDAContext::internal_team_proxy_sync_thread(GDATeam *team_obj, i
 
     pSync[0] = epoch;
     __threadfence_system();
+
     for (int rank = 0; rank < team_obj->num_pes; rank++) {
       const int member = team_obj->get_pe_in_world(rank);
+
       if (member == local_proxy || member < ipc_domain_first_pe || member >= ipc_domain_end_pe) {
         continue;
       }
+
       internal_putmem(&pSync[0], &pSync[0], sizeof(epoch), member, qp_offset + member, wf_info);
     }
+
     pSync[0] = ROCSHMEM_SYNC_VALUE;
   }
+
   __threadfence_system();
 }
 
 __device__ __noinline__ void GDAContext::internal_team_proxy_sync_wg(GDATeam *team_obj, int64_t *pSync,
                                                                      ActiveWFInfo &wf_info, int64_t epoch) {
+
   // Every producer must publish its writes before the leader signals arrival.
   __threadfence_system();
   __syncthreads();
+
   if (is_thread_zero_in_block()) {
     internal_team_proxy_sync_thread(team_obj, pSync, wf_info, epoch);
   }
+
   __threadfence_system();
   __syncthreads();
 }
@@ -205,11 +239,13 @@ __device__ __noinline__ void GDAContext::internal_team_proxy_sync_wg(GDATeam *te
  * @param epoch Unique synchronization epoch.
  */
 __device__ void GDAContext::internal_proxy_sync_wg(GDATeam *team_obj, int64_t *pSync, ActiveWFInfo &wf_info,
-                                                            int64_t epoch) {
-  const auto *team_info = team_obj->tinfo_wrt_world;
-  if (team_info->pe_start == 0 && team_info->stride == 1 && team_obj->num_pes == constmem.num_pes) {
-    internal_world_proxy_sync_wg(constmem.my_pe, team_obj->num_pes, pSync, wf_info, epoch,
-                                 team_obj->pool_index_ % num_qps_per_pe);
+                                                            int64_t epoch, int proxy_qp_row) {
+  const bool world = team_obj == nullptr || proxy::IsWorldMembership(
+      team_obj->tinfo_wrt_world->pe_start, team_obj->tinfo_wrt_world->stride, team_obj->num_pes);
+  if (world) {
+    const int row = proxy_qp_row >= 0 ? proxy_qp_row :
+        (team_obj != nullptr ? team_obj->pool_index_ % num_qps_per_pe : -1);
+    internal_world_proxy_sync_wg(constmem.my_pe, constmem.num_pes, pSync, wf_info, epoch, row);
   } else {
     internal_team_proxy_sync_wg(team_obj, pSync, wf_info, epoch);
   }
@@ -221,8 +257,10 @@ __device__ __noinline__ void GDAContext::internal_proxy_sync_wave(GDATeam *team_
                                                                            ActiveWFInfo &wf_info, int64_t epoch) {
   __threadfence_system();
   __builtin_amdgcn_wave_barrier();
+
   if (is_thread_zero_in_wave()) {
     const auto *info = team_obj->tinfo_wrt_world;
+
     if (info->pe_start == 0 && info->stride == 1 && team_obj->num_pes == constmem.num_pes) {
       internal_world_proxy_sync_thread(constmem.my_pe, team_obj->num_pes, p_sync, wf_info, epoch,
                                        team_obj->pool_index_ % num_qps_per_pe);
@@ -230,6 +268,7 @@ __device__ __noinline__ void GDAContext::internal_proxy_sync_wave(GDATeam *team_
       internal_team_proxy_sync_thread(team_obj, p_sync, wf_info, epoch);
     }
   }
+
   __threadfence_system();
   __builtin_amdgcn_wave_barrier();
 }
@@ -241,6 +280,7 @@ __device__ __noinline__ bool GDAContext::internal_try_sync_scope_pxn(GDATeam *te
   if (!constmem.pxn_enabled) {
     return false;
   }
+
   const auto *info = team_obj->tinfo_wrt_world;
   const bool world = info->pe_start == 0 && info->stride == 1 && team_obj->num_pes == constmem.num_pes;
   const bool eligible =
@@ -249,34 +289,43 @@ __device__ __noinline__ bool GDAContext::internal_try_sync_scope_pxn(GDATeam *te
 
   if (!eligible) {
     internal_require_pxn_route(team_obj, info->pe_start, info->stride, team_obj->num_pes, "sync");
+
     return false;
   }
+
   __threadfence_system();
+
   if constexpr (Scope == ThreadScope::wg) {
     __syncthreads();
   } else if constexpr (Scope == ThreadScope::wave) {
     __builtin_amdgcn_wave_barrier();
   }
+
   const bool leader =
       Scope == ThreadScope::thread || (Scope == ThreadScope::wg ? is_thread_zero_in_block() : is_thread_zero_in_wave());
   ActiveWFInfo wf_info(ctx_id_, Scope);
 
   if (leader) {
     const int64_t epoch = static_cast<int64_t>(team_obj->in_team_proxy_sync_epoch);
+
     if (world) {
       internal_world_proxy_sync_thread(constmem.my_pe, team_obj->num_pes, p_sync, wf_info, epoch,
                                        team_obj->pool_index_ % num_qps_per_pe);
     } else {
       internal_team_proxy_sync_thread(team_obj, p_sync, wf_info, epoch);
     }
+
     team_obj->in_team_proxy_sync_epoch = epoch + 1;
   }
+
   __threadfence_system();
+
   if constexpr (Scope == ThreadScope::wg) {
     __syncthreads();
   } else if constexpr (Scope == ThreadScope::wave) {
     __builtin_amdgcn_wave_barrier();
   }
+
   return true;
 }
 
@@ -286,6 +335,7 @@ __device__ bool GDAContext::internal_try_sync_pxn(GDATeam *team_obj, int64_t *p_
   if (!constmem.pxn_enabled) {
     return false;
   }
+
   switch (scope) {
     case ThreadScope::thread:
       return internal_try_sync_scope_pxn<ThreadScope::thread>(team_obj, p_sync);
@@ -294,6 +344,7 @@ __device__ bool GDAContext::internal_try_sync_pxn(GDATeam *team_obj, int64_t *p_
     case ThreadScope::wg:
       return internal_try_sync_scope_pxn<ThreadScope::wg>(team_obj, p_sync);
   }
+
   return false;
 }
 
@@ -302,6 +353,7 @@ __device__ bool GDAContext::internal_try_sync_range_pxn(int pe_start, int stride
   if (!constmem.pxn_enabled || pe_start != 0 || stride != 1 || pe_size != constmem.num_pes) {
     return false;
   }
+
   return internal_try_sync_pxn(reinterpret_cast<GDATeam *>(ROCSHMEM_TEAM_WORLD), p_sync, scope);
 }
 

@@ -55,7 +55,15 @@ __device__ void QueuePair::shca_write_doorbell(uint64_t db_val,
   *dbrec = (uint32_t)my_sq_counter;
   __atomic_signal_fence(__ATOMIC_SEQ_CST);
 
-  __hip_atomic_store(shca_db.ptr, db_val, __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
+  // QPs on the same NIC can share the MMIO doorbell. One wave store to
+  // the same address from multiple lanes can lose a doorbell write.
+  auto lanes = __ballot(true);
+  while (lanes) {
+    if (static_cast<int>(__lane_id()) == __ffsll(lanes) - 1) {
+      __hip_atomic_store(shca_db.ptr, db_val, __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    lanes &= lanes - 1;
+  }
   if (shca_fwb_bufsize > 0) {
       uint64_t db_uint = __hip_atomic_load(&shca_db.uint, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
       db_uint ^= 0x100;
@@ -64,6 +72,22 @@ __device__ void QueuePair::shca_write_doorbell(uint64_t db_val,
 }
 
 __device__ void QueuePair::shca_quiet() {
+  // CQ reservations, ballots, and the per-wave scratch entry must all
+  // refer to one QP, even when a wave has several active PE groups.
+  const auto qp = reinterpret_cast<uintptr_t>(this);
+  auto lanes = __ballot(true);
+  while (lanes) {
+    const auto leader = __ffsll(lanes) - 1;
+    const auto leader_qp = __shfl(qp, leader);
+    const auto group = __ballot(qp == leader_qp);
+    if (qp == leader_qp) {
+      shca_quiet_wave();
+    }
+    lanes &= ~group;
+  }
+}
+
+__device__ void QueuePair::shca_quiet_wave() {
   constexpr size_t BROADCAST_SIZE = 1024 / WF_SIZE;
   __shared__ uint64_t wqe_broadcast[BROADCAST_SIZE];
   uint8_t wavefront_id = get_flat_block_id() / WF_SIZE;

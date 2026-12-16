@@ -11,6 +11,7 @@ __device__ inline void GDAContext::internal_require_pxn_route(GDATeam *team, int
                                                               int pe_size, const char *operation) {
   const bool world = pe_start == 0 && stride == 1 && pe_size == constmem.num_pes;
   const bool cross_ipc_domain = world ? constmem.world_proxy_ipc_domain_count > 1 : proxy::HasInTeamProxyRoute(team);
+
   if (cross_ipc_domain) {
     LOGD_ERROR_ABORT("PXN %s has no supported proxy algorithm for this team", operation);
   }

@@ -13,7 +13,8 @@ __device__ inline __noinline__ void GDAContext::internal_alltoallv_wg_world_prox
     const size_t source_displs[], ActiveWFInfo &wf_info, int64_t epoch, ProxyAlltoallvLayout *layout) {
   const int pe_size = constmem.num_pes;
   const int proxy_qp_row = team_obj->pool_index_ % num_qps_per_pe;
-  // Select the regular fast path collectively. A locally regular PE may
+
+  // Step 1: publish local layout; select the fast path collectively. A PE may
   // belong to a globally asymmetric exchange, so local checks alone are unsafe.
   size_t *control = reinterpret_cast<size_t *>(team_obj->pWrk);
   const size_t local_count = source_nelems[0];
@@ -29,55 +30,69 @@ __device__ inline __noinline__ void GDAContext::internal_alltoallv_wg_world_prox
     control[0] = local_regular;
     control[1] = local_count;
   }
+
   __threadfence_system();
   __syncthreads();
-  internal_world_proxy_sync_wg(constmem.my_pe, pe_size, team_obj->alltoall_pSync, wf_info, epoch++, proxy_qp_row);
+  internal_proxy_sync_wg(nullptr, team_obj->alltoall_pSync, wf_info, epoch++, proxy_qp_row);
 
-  // Aggregate over local IPC first; only one descriptor per IPC domain crosses
+  // Step 2: aggregate over local IPC; one descriptor per IPC domain crosses
   // the network. Slots 0/2/4/6 hold local, fetched, aggregate and received pairs.
   bool regular = true;
   size_t common_count = 0;
+
   for (int ipc_domain = 0; ipc_domain < constmem.world_proxy_ipc_domain_count; ipc_domain++) {
     const int first = constmem.world_proxy_ipc_domain_first_pes[ipc_domain];
+
     if (constmem.my_pe == first) {
       if (is_thread_zero_in_block()) {
         control[4] = control[0];
         control[5] = control[1];
       }
+
       __syncthreads();
+
       for (int peer = first + 1; peer < proxy::WorldProxyIpcDomainEnd(first); peer++) {
-        internal_proxy_getmem_wg(control + 2, control, 2 * sizeof(size_t), peer, proxy_qp_row, wf_info);
+        const auto task = proxy::MakeProxyReadTask(peer, constmem.my_pe, control + 2, control, 2 * sizeof(size_t));
+        internal_proxy_execute_transfer<ThreadScope::wg, proxy::ProxyTransferPhase::Distribute>(task, proxy_qp_row, wf_info);
+
         if (is_thread_zero_in_block()) {
           control[4] = control[4] && uncached_load(control + 2) && control[5] == uncached_load(control + 3);
         }
+
         __syncthreads();
       }
     }
+
     __threadfence_system();
     __syncthreads();
+
     // Root-side proxies must not fetch the descriptor before aggregation ends.
-    internal_world_proxy_sync_wg(constmem.my_pe, pe_size, team_obj->alltoall_pSync, wf_info, epoch++, proxy_qp_row);
+    internal_proxy_sync_wg(nullptr, team_obj->alltoall_pSync, wf_info, epoch++, proxy_qp_row);
     internal_broadcast_wg(control + 6, control + 4, 2, first, 0, 1, pe_size, team_obj->alltoall_pSync, epoch,
                           proxy_qp_row, team_obj);
     epoch += proxy::kWorldBroadcastSyncPhases;
     const size_t ipc_domain_regular = __hip_atomic_load(control + 6, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
     const size_t ipc_domain_element_count = __hip_atomic_load(control + 7, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+
     if (ipc_domain == 0) {
       common_count = ipc_domain_element_count;
     }
+
     regular = regular && ipc_domain_regular && ipc_domain_element_count == common_count;
+
     // Every lane must consume this descriptor before its receive slot is reused.
     __syncthreads();
-    internal_world_proxy_sync_wg(constmem.my_pe, pe_size, team_obj->alltoall_pSync, wf_info, epoch++, proxy_qp_row);
+    internal_proxy_sync_wg(nullptr, team_obj->alltoall_pSync, wf_info, epoch++, proxy_qp_row);
   }
 
-  // Publish one decision for the whole workgroup, including the next free
+  // Step 3: publish one workgroup decision, including the next free
   // synchronization epoch. No helper writes through a caller-private reference.
   if (is_thread_zero_in_block()) {
     layout->count = common_count;
     layout->next_epoch = epoch;
     layout->uniform = regular;
   }
+
   __syncthreads();
 }
 
@@ -97,9 +112,10 @@ __device__ __noinline__ int64_t GDAContext::internal_alltoallv_wg_world_proxy_pa
   const int pe_size = constmem.num_pes;
   const int proxy_qp_row = team_obj->pool_index_ % num_qps_per_pe;
   const size_t metadata_bytes = static_cast<size_t>(pe_size) * sizeof(size_t);
-  // The host limits WORLD proxy synchronization to this many PEs.
+
+  // Proxy routing bounds the largest supported WORLD count table.
   // Even the largest supported count table leaves room for a payload element.
-  static_assert(ROCSHMEM_BARRIER_SYNC_SIZE * sizeof(size_t) + sizeof(T) <= kWorkspaceBytes / 2,
+  static_assert(ROCSHMEM_PROXY_MAX_PES * sizeof(size_t) + sizeof(T) <= kWorkspaceBytes / 2,
                 "WORLD alltoallv needs room for counts and payload");
   size_t *row_counts = reinterpret_cast<size_t *>(workspace + kWorkspaceBytes - metadata_bytes);
   const size_t row_capacity = (half_bytes - metadata_bytes) / sizeof(T);
@@ -114,7 +130,7 @@ __device__ __noinline__ int64_t GDAContext::internal_alltoallv_wg_world_proxy_pa
 
     __threadfence_system();
     __syncthreads();
-    internal_world_proxy_sync_wg(constmem.my_pe, pe_size, team_obj->alltoall_pSync, wf_info, epoch++, proxy_qp_row);
+    internal_proxy_sync_wg(nullptr, team_obj->alltoall_pSync, wf_info, epoch++, proxy_qp_row);
     internal_broadcast_wg(received_count, stage_count, pe_size, source_pe, 0, 1, pe_size, team_obj->alltoall_pSync,
                           epoch, proxy_qp_row, team_obj);
     epoch += proxy::kWorldBroadcastSyncPhases;
@@ -122,17 +138,21 @@ __device__ __noinline__ int64_t GDAContext::internal_alltoallv_wg_world_proxy_pa
     for (int peer = get_flat_block_id(); peer < pe_size; peer += get_flat_block_size()) {
       row_counts[peer] = __hip_atomic_load(received_count + peer, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
+
     __syncthreads();
-    internal_world_proxy_sync_wg(constmem.my_pe, pe_size, team_obj->alltoall_pSync, wf_info, epoch++, proxy_qp_row);
+    internal_proxy_sync_wg(nullptr, team_obj->alltoall_pSync, wf_info, epoch++, proxy_qp_row);
 
     size_t row_elements = 0;
     size_t wanted_begin = 0;
+
     for (int peer = 0; peer < pe_size; peer++) {
       if (peer < constmem.my_pe) {
         wanted_begin += row_counts[peer];
       }
+
       row_elements += row_counts[peer];
     }
+
     const size_t total = dest_nelems[source_pe];
     const size_t local_elements = total / wg_count + (static_cast<size_t>(wg_id) < total % wg_count);
     const size_t wanted_elements = min(row_counts[constmem.my_pe], local_elements);
@@ -140,11 +160,14 @@ __device__ __noinline__ int64_t GDAContext::internal_alltoallv_wg_world_proxy_pa
 
     for (size_t offset = 0; offset < row_elements; offset += row_capacity) {
       const size_t tile = min(row_capacity, row_elements - offset);
+
       if (constmem.my_pe == source_pe) {
         size_t peer_begin = 0;
+
         for (int peer = 0; peer < pe_size; peer++) {
           const size_t begin = max(offset, peer_begin);
           const size_t end = min(offset + tile, peer_begin + row_counts[peer]);
+
           if (begin < end) {
             const size_t send_total = source_nelems[peer];
             const size_t send_begin =
@@ -153,25 +176,29 @@ __device__ __noinline__ int64_t GDAContext::internal_alltoallv_wg_world_proxy_pa
                                        source + source_displs[peer] + send_begin + begin - peer_begin,
                                        (end - begin) * sizeof(T));
           }
+
           peer_begin += row_counts[peer];
         }
       }
+
       __threadfence_system();
       __syncthreads();
-      internal_world_proxy_sync_wg(constmem.my_pe, pe_size, team_obj->alltoall_pSync, wf_info, epoch++, proxy_qp_row);
+      internal_proxy_sync_wg(nullptr, team_obj->alltoall_pSync, wf_info, epoch++, proxy_qp_row);
       internal_broadcast_wg(received, stage, static_cast<int>(tile), source_pe, 0, 1, pe_size, team_obj->alltoall_pSync,
                             epoch, proxy_qp_row, team_obj);
       epoch += proxy::kWorldBroadcastSyncPhases;
       const size_t begin = max(offset, wanted_begin);
       const size_t end = min(offset + tile, wanted_begin + wanted_elements);
+
       if (begin < end) {
         for (size_t i = get_flat_block_id(); i < end - begin; i += get_flat_block_size()) {
           dest[dest_displs[source_pe] + local_begin + begin - wanted_begin + i] =
               uncached_load(received + begin - offset + i);
         }
       }
+
       __syncthreads();
-      internal_world_proxy_sync_wg(constmem.my_pe, pe_size, team_obj->alltoall_pSync, wf_info, epoch++, proxy_qp_row);
+      internal_proxy_sync_wg(nullptr, team_obj->alltoall_pSync, wf_info, epoch++, proxy_qp_row);
     }
   }
 
@@ -202,10 +229,13 @@ __device__ __noinline__ void GDAContext::internal_alltoallv_wg_world_proxy_pxn(
   const size_t common_count = layout.count;
   const bool regular = layout.uniform;
   epoch = layout.next_epoch;
+
   if (is_thread_zero_in_block()) {
     team_obj->proxy_alltoall_sync_epoch = epoch;
   }
+
   __syncthreads();
+
   if (regular) {
     size_t begin = 0;
     size_t count = 0;
@@ -214,11 +244,13 @@ __device__ __noinline__ void GDAContext::internal_alltoallv_wg_world_proxy_pxn(
                     static_cast<int>(begin), static_cast<int>(count));
     return;
   }
+
   epoch = internal_alltoallv_wg_world_proxy_packed_rows_pxn(team_obj, dest, dest_nelems, dest_displs, source, source_nelems,
                                                         source_displs, wg_id, wg_count, wf_info, epoch);
   if (is_thread_zero_in_block()) {
     team_obj->proxy_alltoall_sync_epoch = epoch;
   }
+
   __syncthreads();
 }
 
@@ -245,15 +277,19 @@ __device__ __noinline__ void GDAContext::alltoallv_copy_nopxn(rocshmem_team_t te
       size_t offset = 0;
       size_t count = 0;
       split_wg_range(source_nelems[j], wg_id, wg_count, &offset, &count);
+
       if (count > static_cast<size_t>(tmp_buf_off)) {
         LOGD_ERROR_ABORT("GDA alltoallv COPY source exceeds pWrk slot");
       }
+
       split_wg_range(dest_nelems[j], wg_id, wg_count, &offset, &count);
+
       if (count > static_cast<size_t>(tmp_buf_off)) {
         LOGD_ERROR_ABORT("GDA alltoallv COPY destination exceeds pWrk slot");
       }
     }
   }
+
   __syncthreads();
 
   // Have each PE put their designated data to the other PEs
@@ -281,6 +317,7 @@ __device__ __noinline__ void GDAContext::alltoallv_copy_nopxn(rocshmem_team_t te
     int qp_index = get_team_qp_index(team_obj, dest_pe);
 
     long *sync_flags = &pSync[alltoall_pSync_offset + j];
+
     while (uncached_load(sync_flags) < completion_count) {
     }
 
@@ -309,6 +346,7 @@ __device__ __noinline__ void GDAContext::alltoallv_copy_nopxn(rocshmem_team_t te
   if (is_thread_zero_in_block()) {
     team_obj->alltoall_sequence_number++;
   }
+
   __syncthreads();
 }
 
@@ -403,6 +441,7 @@ __device__ __noinline__ void GDAContext::alltoallv_get_nopxn(rocshmem_team_t tea
     int dest_pe = team_obj->get_pe_in_world(j);
     int qp_index = get_team_qp_index(team_obj, dest_pe);
     long *sync_flags = &pSync[alltoall_pSync_offset + j];
+
     while (uncached_load(sync_flags) < completion_count) {
     }
 
@@ -422,9 +461,11 @@ __device__ __noinline__ void GDAContext::alltoallv_das(rocshmem_team_t team, T *
                                                        const size_t dest_displs[], T *source,
                                                        const size_t source_nelems[], const size_t source_displs[],
                                                        int wg_id, int wg_count) {
+
   // The on-stream launcher supplies one independent team per workgroup.
   // Partition every PE pair exactly as the latest COPY/GET implementations do.
   GDATeam *pxn_team = reinterpret_cast<GDATeam *>(team);
+
   if (internal_try_collective_pxn(pxn_team, pxn_team->tinfo_wrt_world->pe_start, pxn_team->tinfo_wrt_world->stride,
       pxn_team->num_pes, "alltoallv",
       [&] __device__() {
@@ -433,8 +474,10 @@ __device__ __noinline__ void GDAContext::alltoallv_das(rocshmem_team_t team, T *
                 pxn_team->tinfo_wrt_world->stride, pxn_team->num_pes)) {
           return false;
         }
+
         internal_alltoallv_wg_world_proxy_pxn(pxn_team, dest, dest_nelems, dest_displs, source,
                                           source_nelems, source_displs, wg_id, wg_count);
+
         return true;
       })) {
     return;
