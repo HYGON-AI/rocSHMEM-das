@@ -38,12 +38,14 @@ __device__ __forceinline__ void broadcast_proxy_copy_root_wg(char *target, const
       const int4 v2 = input[first + 2 * threads];
       const int4 v3 = input[first + 3 * threads];
       // Match the original Put system-visible store policy, issuing
-      // all four stores together; the stage phase fences every writer.
+      // all four stores together. Complete their use of payload VGPRs before
+      // the next iteration can reuse them; the stage still fences every writer.
       asm volatile(
           "flat_store_dwordx4 %0, %4, glc slc\n"
           "flat_store_dwordx4 %1, %5, glc slc\n"
           "flat_store_dwordx4 %2, %6, glc slc\n"
-          "flat_store_dwordx4 %3, %7, glc slc"
+          "flat_store_dwordx4 %3, %7, glc slc\n"
+          "s_waitcnt vmcnt(0)"
           :
           : "v"(output + first), "v"(output + first + threads),
             "v"(output + first + 2 * threads), "v"(output + first + 3 * threads),
@@ -259,7 +261,8 @@ __device__ __forceinline__ bool proxy_broadcast_validate_team_wg(
           constmem.ipc_stride == 1 && first >= s.pe_start &&
           (first - s.pe_start) % s.local_shm_size == 0 && s.pe_size % s.local_shm_size == 0 &&
           first + s.local_shm_size <= s.pe_start + s.pe_size && s.pe_size > s.local_shm_size &&
-          constmem.gda_provider == GDAProvider::MLX5 && warpSize == WF_SIZE &&
+          (constmem.gda_provider == GDAProvider::MLX5 ||
+           constmem.gda_provider == GDAProvider::SHCA) && warpSize == WF_SIZE &&
           s.ipcImpl_.isIpcAvailable(constmem.my_pe, constmem.my_pe, &self_slot) &&
           self_slot == constmem.my_pe - first) {
         vote = s.local_shm_size;
@@ -1426,6 +1429,10 @@ __device__ bool GDAContext::internal_broadcastmem_wg_proxy_nopxn(void *dst, cons
     return true;
   }
 
+  if (is_thread_zero_in_block())
+    LOGD_TRACE("non-PXN broadcast large=%d provider=%d bytes=%zu",
+               static_cast<int>(nbytes > kProxyBroadcastLargeThreshold),
+               static_cast<int>(constmem.gda_provider), nbytes);
   p.epoch = static_cast<long>(ready_team->bcast_sequence_number % INT64_MAX) + 1;
   proxy_broadcast_begin_epoch_wg(s, p, ops);
   const auto w = proxy_broadcast_make_threads();
@@ -1454,101 +1461,6 @@ __device__ bool GDAContext::internal_broadcastmem_wg_proxy_nopxn(void *dst, cons
   proxy_broadcast_fanout_segments_wg(s, p, w, g, ops);
   proxy_broadcast_finish_wg(s, p, w, ops, completion);
   return true;
-}
-
-__device__ bool GDAContext::try_broadcast_ready_fanout_wg_nopxn(const BroadcastFanout &fanout,
-    GDATeam *ready_team, int pe_size, ActiveWFInfo &wf_info) {
-  if (constmem.pxn_enabled || !ready_team || !ready_team->bcast_ready) return false;
-
-  long *ready = ready_team->bcast_ready;
-  const long epoch = static_cast<long>(ready_team->bcast_sequence_number % INT64_MAX) + 1;
-  if (fanout.local_slot < fanout.proxies) {
-    // All staging writers and the thread waiting on GET completion precede publication.
-    __syncthreads();
-    if (is_thread_zero_in_block()) {
-      __threadfence_system();
-      __hip_atomic_store(&ready[fanout.local_slot], epoch, __ATOMIC_RELEASE,
-                         __HIP_MEMORY_SCOPE_SYSTEM);
-    }
-    __syncthreads();
-  }
-
-  constexpr size_t wave_fanout_min_bytes = 512 * 1024;
-  if (fanout.nbytes < wave_fanout_min_bytes && fanout.proxies <= 64 &&
-      pe_size < ROCSHMEM_BCAST_SYNC_SIZE) {
-    broadcast_gather_ready_segments_wg_nopxn(fanout, ready, epoch, wf_info);
-  } else {
-    broadcast_gather_ready_segments_wave_nopxn(fanout, ready, epoch);
-  }
-  return true;
-}
-
-__device__ void GDAContext::broadcast_gather_ready_segments_wg_nopxn(const BroadcastFanout &fanout,
-    long *ready, long epoch, ActiveWFInfo &wf_info) {
-  // This control value belongs to the WG, never to any collective's pSync.
-  __shared__ int selected_slot;
-  uint64_t pending = fanout.proxies == 64 ? ~uint64_t{0} : (uint64_t{1} << fanout.proxies) - 1;
-  if (fanout.local_slot < fanout.proxies) pending &= ~(uint64_t{1} << fanout.local_slot);
-
-  int scan_start = 0;
-  while (pending) {
-    if (is_thread_zero_in_block()) {
-      int slot = scan_start;
-      for (;;) {
-        if (pending & (uint64_t{1} << slot)) {
-          // Proxy admission guarantees that contiguous IPC slots name these owners.
-          auto *flag = reinterpret_cast<long *>(get_local_ptr(&ready[slot], slot));
-          if (__hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) == epoch) break;
-        }
-        if (++slot == fanout.proxies) slot = 0;
-      }
-      selected_slot = slot;
-    }
-    __syncthreads();
-    const int slot = selected_slot;
-    const size_t begin = static_cast<size_t>(slot) * fanout.chunk;
-    char *segment = fanout.dst + begin;
-    const int peer = constmem.ipc_first_pe + slot;
-    internal_getmem_wg(segment, segment, min(fanout.chunk, fanout.nbytes - begin), peer, peer, wf_info);
-    pending &= ~(uint64_t{1} << slot);
-    scan_start = (slot + 1 == fanout.proxies) ? 0 : slot + 1;
-    __syncthreads();
-  }
-}
-
-__device__ void GDAContext::broadcast_gather_ready_segments_wave_nopxn(const BroadcastFanout &fanout,
-    long *ready, long epoch) {
-  constexpr int max_ipc_waves = 8;
-  const int tid = get_flat_block_id();
-  const int lane = tid % warpSize;
-  // ipcCopy_wave indexes lanes using WF_SIZE; mismatches use a uniform WG copy.
-  const bool wave_copy = warpSize == WF_SIZE;
-  const int group = wave_copy ? tid / WF_SIZE : 0;
-  const int available_waves = (get_flat_block_size() + WF_SIZE - 1) / WF_SIZE;
-  const int groups = wave_copy ? min(max_ipc_waves, available_waves) : 1;
-  if (group < groups) {
-    for (int slot = group; slot < fanout.proxies; slot += groups) {
-      if (slot == fanout.local_slot) continue;
-      auto *flag = reinterpret_cast<long *>(get_local_ptr(&ready[slot], slot));
-      int arrived = 0;
-      do {
-        if (lane == 0) {
-          arrived = __hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) == epoch;
-        }
-      } while (!__shfl(arrived, 0));
-
-      const size_t begin = static_cast<size_t>(slot) * fanout.chunk;
-      char *segment = fanout.dst + begin;
-      char *source = get_local_ptr(segment, slot);
-      const size_t length = min(fanout.chunk, fanout.nbytes - begin);
-      if (wave_copy) {
-        ipcImpl_.ipcCopy_wave<MemcpyKind::GetBlocking>(segment, source, length, slot);
-      } else {
-        ipcImpl_.ipcCopy_wg<MemcpyKind::GetBlocking>(segment, source, length, slot);
-      }
-    }
-  }
-  __syncthreads();
 }
 
 __device__ void GDAContext::broadcastmem_wg_das(rocshmem_team_t team, void *dst, const void *src, int nelems,

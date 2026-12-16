@@ -46,7 +46,7 @@ QueuePair::QueuePair(struct ibv_pd* pd, int gda_provider) {
   }
   allocator.allocate((void**)&nonfetching_atomic, 8);
   CHECK_HIP(hipHostMalloc((void**)&fetching_atomic, 8 * FETCHING_ATOMIC_CNT, hipHostMallocDefault));
-  allocator.allocate((void**)&fetching_atomic_freelist, sizeof(FreeListT*));
+  allocator.allocate((void**)&fetching_atomic_freelist, sizeof(FreeListT));
   new (fetching_atomic_freelist) FreeListT(HIPAllocator());
 
   CHECK_HIP(hipMemset(nonfetching_atomic, 0, 8));
