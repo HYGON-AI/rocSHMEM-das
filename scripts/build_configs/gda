@@ -51,6 +51,7 @@ cmake \
     -DMONOLITHIC_PACKAGE=ON \
     -DASAN=${ASAN:-OFF} \
     -DBUILD_SPLIT_LIBRARIES=ON \
+    -DSHCA_GENERAL_DRIVER=OFF \
     "$@" "$src_path"
 cmake --build . --parallel 16
 cmake --install .
