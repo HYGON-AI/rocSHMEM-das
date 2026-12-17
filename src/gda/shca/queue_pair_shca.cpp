@@ -55,7 +55,15 @@ __device__ void QueuePair::shca_write_doorbell(uint64_t db_val,
   *dbrec = (uint32_t)my_sq_counter;
   __atomic_signal_fence(__ATOMIC_SEQ_CST);
 
-  __hip_atomic_store(shca_db.ptr, db_val, __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
+  // QPs on the same NIC can share the MMIO doorbell. One wave store to
+  // the same address from multiple lanes can lose a doorbell write.
+  auto lanes = __ballot(true);
+  while (lanes) {
+    if (static_cast<int>(__lane_id()) == __ffsll(lanes) - 1) {
+      __hip_atomic_store(shca_db.ptr, db_val, __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    lanes &= lanes - 1;
+  }
   if (shca_fwb_bufsize > 0) {
       uint64_t db_uint = __hip_atomic_load(&shca_db.uint, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
       db_uint ^= 0x100;
@@ -64,6 +72,22 @@ __device__ void QueuePair::shca_write_doorbell(uint64_t db_val,
 }
 
 __device__ void QueuePair::shca_quiet() {
+  // CQ reservations, ballots, and the per-wave scratch entry must all
+  // refer to one QP, even when a wave has several active PE groups.
+  const auto qp = reinterpret_cast<uintptr_t>(this);
+  auto lanes = __ballot(true);
+  while (lanes) {
+    const auto leader = __ffsll(lanes) - 1;
+    const auto leader_qp = __shfl(qp, leader);
+    const auto group = __ballot(qp == leader_qp);
+    if (qp == leader_qp) {
+      shca_quiet_wave();
+    }
+    lanes &= ~group;
+  }
+}
+
+__device__ void QueuePair::shca_quiet_wave() {
   constexpr size_t BROADCAST_SIZE = 1024 / WF_SIZE;
   __shared__ uint64_t wqe_broadcast[BROADCAST_SIZE];
   uint8_t wavefront_id = get_flat_block_id() / WF_SIZE;
@@ -360,29 +384,7 @@ __device__ uint64_t QueuePair::shca_post_wqe_amo(
 }
 
 __device__ void QueuePair::shca_quiet_single() {
-  while (true) {
-    uint64_t completed = __hip_atomic_load(&quiet_completed, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
-    uint64_t posted = __hip_atomic_load(&quiet_posted, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
-    if (completed == posted) return;
-
-    uint64_t cq_index = completed % cq_cnt;
-    volatile shca_cqe64 *cqe = &shca_cq_buf[cq_index];
-    uint8_t owner_bit = (completed >> cq_log_cnt) & 1;
-    uint8_t own_se_op;
-    do {
-      own_se_op = *((volatile uint8_t*)&cqe->own_se_op);
-    } while ((own_se_op & 1) == owner_bit ||
-             (own_se_op >> 4) == SHCA_CQE_INVALID);
-
-    shca_check_cqe_error(cqe, own_se_op >> 4, completed);
-    uint16_t wqe_counter = *((volatile uint16_t*)&cqe->wqe_counter);
-    uint64_t wqe_id = outstanding_wqes[wqe_counter];
-    *((volatile uint8_t*)&cqe->own_se_op) = static_cast<uint8_t>((SHCA_CQE_INVALID << 4) | owner_bit);
-    __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    *cq_dbrec = static_cast<uint32_t>(completed + 1);
-    __hip_atomic_fetch_max(&sq_sunk, wqe_id + 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-    __hip_atomic_store(&quiet_completed, completed + 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-  }
+  shca_quiet();
 }
 
 }  // namespace rocshmem
