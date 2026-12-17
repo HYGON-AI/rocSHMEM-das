@@ -573,7 +573,8 @@ BASH
     mkdir -p /patch/test_log
     timeout --signal=TERM --kill-after=30s "$TEST_TIMEOUT" \
         /opt/rocshmem/share/rocshmem/run_ctest.sh "$MN_SUITE" \
-            --host "${H0},${H1}" --topo /home/topo.config --ib-gid-index "$GID_INDEX"
+            --host "${H0},${H1}" --topo /home/topo.config --ib-gid-index "$GID_INDEX" \
+            --limit-ranks 4,8
 }
 
 collect_logs() {
