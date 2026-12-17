@@ -17,8 +17,11 @@ Labels:
   full           Full tests (IPC + GDA + RO)
 
 Options:
-  --host         MPI host specification for multi-node tests (required)
+  --host         MPI host specification for GDA tests (required)
                  Example: --host host1,host2
+  --limit-ranks <single,multi>
+                 Set rank limits for single-host and multi-host tests
+                 Example: --limit-ranks 4,8
   --topo         Topology config file for GDA backend (optional)
                  Forwarded to ranks via -x ROCSHMEM_TOPO_FILE_FORCE
                  Example: --topo path/to/topo.config
@@ -59,11 +62,22 @@ HOST_SPEC=""
 TOPO_FILE=""
 IB_GID_INDEX=1
 EXTRA_MPI_ARGS=""
+SINGLE_RANK_LIMIT=""
+MULTI_RANK_LIMIT=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --host)
             [[ -z "${2:-}" ]] && { echo "Error: --host requires an argument" >&2; usage; }
             HOST_SPEC="$2"
+            shift 2
+            ;;
+        --limit-ranks)
+            if [[ ! "${2:-}" =~ ^([1-9][0-9]*),([1-9][0-9]*)$ ]]; then
+                echo "Error: --limit-ranks requires two positive integers, e.g. 4,8" >&2
+                usage
+            fi
+            SINGLE_RANK_LIMIT="${BASH_REMATCH[1]}"
+            MULTI_RANK_LIMIT="${BASH_REMATCH[2]}"
             shift 2
             ;;
         --topo)
@@ -127,6 +141,7 @@ echo "=========================================="
 
 # MPI host spec (required for GDA multi-node tests)
 HOST_PARAM="--host $HOST_SPEC"
+IFS=',' read -r -a MPI_HOSTS <<< "$HOST_SPEC"
 
 # IB GID index: forward via -x for multi-node propagation; shared by ROCSHMEM & UCX
 # Validate to prevent MPI param injection (must be numeric)
@@ -155,13 +170,27 @@ parse_label() {
     CTEST_LABEL="$1"
     case "$1" in
         quick|smoke|standard)
-            BACKENDS="ipc gda";     EXTRA_ARGS=(-R '_uuid$' -E '^unit') ;;
+            BACKENDS="ipc gda";     EXTRA_ARGS=(-R '_uuid$') ;;
         pr|comprehensive|nightly|full)
             # RO backend is not currently supported in the test matrix
-            BACKENDS="ipc gda"; EXTRA_ARGS=(-E '^unit') ;;
+            BACKENDS="ipc gda"; EXTRA_ARGS=() ;;
         *)
             echo "Error: Unknown label '$1'" >&2; usage ;;
     esac
+}
+
+# Match longer numbers and equal-length numbers whose first differing digit is larger.
+rank_exclusion() {
+    local limit=$1 suffix="" digit i
+    local pattern=""
+    for ((i=${#limit}-1; i>=0; i--)); do
+        digit=${limit:i:1}
+        if ((digit < 9)); then
+            pattern+="|${limit:0:i}[$((digit + 1))-9]$suffix"
+        fi
+        suffix+='[0-9]'
+    done
+    printf '_n([1-9]%s+%s)(_|$)' "$suffix" "$pattern"
 }
 
 # Run one backend: run_backend <backend> <mpi_params> <ctest_label> <extra_args...>
@@ -169,6 +198,15 @@ run_backend() {
     local backend=$1 mpi_params=$2 ctest_label=$3
     shift 3
     local -a extra=("$@")
+    local excluded='^unit'
+    if [[ -n "$SINGLE_RANK_LIMIT" ]]; then
+        if [[ "$backend" != ipc && ${#MPI_HOSTS[@]} -gt 1 ]]; then
+            excluded+="|$(rank_exclusion "$MULTI_RANK_LIMIT")"
+        else
+            excluded+="|$(rank_exclusion "$SINGLE_RANK_LIMIT")"
+        fi
+    fi
+    extra+=(-E "$excluded")
     local log="${LOG_PREFIX}_${backend}_${ctest_label}.log"
 
     echo ""
