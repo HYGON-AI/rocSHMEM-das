@@ -62,7 +62,8 @@ class IpcOnImpl {
 
   __host__ void ipcHostInit(int my_pe, const HEAP_BASES_T &heap_bases,
                             const HEAP_BASES_T &heap_bases_hdp,
-                            TcpBootstrap *bootstrap, size_t heap_size = 0);
+                            TcpBootstrap *bootstrap, size_t heap_size,
+                            size_t heap_size_hdp);
 
   __host__ void ipcHostStop();
 
@@ -186,7 +187,8 @@ class IpcOffImpl {
 
   __host__ void ipcHostInit(int my_pe, const HEAP_BASES_T &heap_bases,
                             const HEAP_BASES_T &heap_bases_hdp,
-                            TcpBootstrap *bootstrap, size_t heap_size = 0){}
+                            TcpBootstrap *bootstrap, size_t heap_size,
+                            size_t heap_size_hdp){}
 
   __host__ void ipcHostStop() {}
 
