@@ -1,4 +1,3 @@
 self-hosted-runner:
   labels:
     - hygon-build
-    - hygon-bw1100-16card

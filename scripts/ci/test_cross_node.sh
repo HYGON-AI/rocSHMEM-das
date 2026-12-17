@@ -10,9 +10,11 @@ if [[ "${1:-}" == dispatch ]]; then
 """多机 CI 调度器：在 ci-multinode 里创建两个 worker 的 Volcano Job，
 等待完成，收集各 Pod 日志，清理，返回退出码。
 
-测试模式固定使用两个节点，每节点 8 张卡。打包模式使用一个节点，不申请卡。
+测试模式固定使用两个节点，每节点默认 8 张卡（双机 16 卡）；可通过 MN_CARDS
+覆盖（例如普通 PR CI 使用每节点 4 张卡，双机共 8 卡）。
 
 环境变量：
+  MN_CARDS              每个测试 worker 申请的卡数（由 workflow 从仓库变量传入，默认 8）
   CPU_KERNEL_NUM        每个测试 worker 的 CPU 请求和上限（未设置时分别为 32 和 64）
   TEST_MEMORY_REQUEST   每个测试 worker 的内存请求（默认 64Gi）
   TEST_MEMORY_LIMIT     每个测试 worker 的内存上限（默认 192Gi）
@@ -20,8 +22,8 @@ if [[ "${1:-}" == dispatch ]]; then
   MN_IMAGE              工作镜像
   MN_STAGE              本轮在共享存储上的暂存目录
   MN_LOG_DIR            调度器本地的日志目录
-  MN_TIMEOUT            打包总时限 / 双机 worker 启动后的测试时限（默认 3600 秒）
-  MN_PENDING_TIMEOUT    仅打包使用的调度时限（默认 600 秒）
+  MN_TIMEOUT            双机 worker 启动后的测试时限（默认 3600 秒）
+  MN_PENDING_TIMEOUT    等待 worker 全部启动（排队等卡）的时限（未设置则不限制）
   MN_NAME               本轮唯一的 Volcano Job 名
   MN_NAMESPACE          目标命名空间（默认 ci-multinode）
 """
@@ -45,10 +47,8 @@ NODE_SELECTOR = json.loads(os.environ.get("MN_NODE_SELECTOR") or
                            '{"ci.hygon.cn/hcu-model": "bw1100", "ci.hygon.cn/hcu-health": "ok"}')
 HCU_RESOURCE = os.environ.get("MN_HCU_RESOURCE", "hygon.com/hcu")
 RDMA_RESOURCE = os.environ.get("MN_RDMA_RESOURCE", "rdma/hca_shared_devices_a")
-MODE = os.environ.get("MN_MODE", "test")
-BUILD = MODE == "build"
-NODES = 1 if BUILD else 2
-CARDS = 0 if BUILD else 8
+NODES = 2
+CARDS = int(os.environ.get("MN_CARDS", "").strip() or "8")
 CPU_KERNEL_NUM = os.environ.get("CPU_KERNEL_NUM", "").strip()
 MEMORY_REQUEST = os.environ.get("TEST_MEMORY_REQUEST", "").strip() or "64Gi"
 MEMORY_LIMIT = os.environ.get("TEST_MEMORY_LIMIT", "").strip() or "192Gi"
@@ -56,14 +56,13 @@ RDMA_COUNT = os.environ.get("TEST_RDMA_COUNT", "").strip() or "1"
 IMAGE = os.environ.get("MN_IMAGE", "")
 STAGE = os.environ.get("MN_STAGE", "")
 TIMEOUT = int(os.environ.get("MN_TIMEOUT") or 3600)
-PENDING_TIMEOUT = int(os.environ.get("MN_PENDING_TIMEOUT") or 600)
+PENDING_TIMEOUT = int(os.environ.get("MN_PENDING_TIMEOUT", "").strip() or "0")
 NAME = os.environ.get("MN_NAME", "")
 JOB_PATH = f"/apis/batch.volcano.sh/v1alpha1/namespaces/{NS}/jobs"
 POD_PATH = f"/api/v1/namespaces/{NS}/pods"
 WORKER_ENV = ("MN_STAGE", "MN_SUITE", "MN_PACKAGE_DIR", "PIP_INDEX_URL",
               "SHCA_TOOLS_RPM_BASE_URL", "ROCSHMEM_CI_ROCKY_REPO",
               "ROCSHMEM_CI_GID_INDEX", "ROCSHMEM_CI_TEST_TIMEOUT",
-              "ROCSHMEM_PACKAGE_SHA",
               "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")
 
 
@@ -123,8 +122,7 @@ def task(i):
                         {"name": "MY_POD_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}},
                         {"name": "MN_CARDS", "value": str(CARDS)},
                     ] + [{"name": key, "value": os.environ.get(key, "")} for key in WORKER_ENV],
-                    "command": (["bash", f"{STAGE}/build_package.sh", "__ci_build"]
-                                if BUILD else ["bash", f"{STAGE}/test_cross_node.sh"]),
+                    "command": ["bash", f"{STAGE}/test_cross_node.sh"],
                     "resources": {
                         "requests": {"cpu": CPU_KERNEL_NUM or "32", "memory": MEMORY_REQUEST,
                                      HCU_RESOURCE: str(CARDS),
@@ -145,20 +143,6 @@ def task(i):
             },
         },
     }
-    if BUILD:
-        pod = task_spec["template"]["spec"]
-        pod["hostNetwork"] = False
-        pod["dnsPolicy"] = "ClusterFirst"
-        container = pod["containers"][0]
-        container["securityContext"]["privileged"] = False
-        # Match the release container's HYHAL headers and libraries.
-        pod["volumes"].append({"name": "hyhal", "hostPath": {"path": "/opt/hyhal", "type": "Directory"}})
-        container["volumeMounts"].append({"name": "hyhal", "mountPath": "/opt/hyhal", "readOnly": True})
-        # Parallel AMDGPU device links need more system memory than test workers.
-        container["resources"] = {
-            "requests": {"cpu": "32", "memory": "128Gi"},
-            "limits": {"cpu": "64", "memory": "512Gi"},
-        }
     return task_spec
 
 
@@ -202,14 +186,14 @@ def run_job():
         "spec": {
             "minAvailable": NODES,
             "schedulerName": "volcano",
-            "queue": os.environ.get("MN_QUEUE") or ("ci-cpu" if BUILD else "ci-hcu"),
+            "queue": os.environ.get("MN_QUEUE") or "ci-hcu",
             "tasks": [task(i) for i in range(NODES)],
         },
     })
     print("[dispatcher] submitted", flush=True)
 
     started_at = time.monotonic()
-    deadline = started_at + TIMEOUT if BUILD else None
+    deadline = None
     phase = ""
     ever_started = False
     states = []
@@ -219,7 +203,7 @@ def run_job():
         pods = api(f"{POD_PATH}?labelSelector=app={NAME}")
         states = [(p["metadata"]["name"], p["status"].get("phase")) for p in pods.get("items", [])]
         if len(states) == NODES and all(ph in ("Running", "Succeeded", "Failed") for _, ph in states):
-            if not ever_started and not BUILD:
+            if not ever_started:
                 deadline = time.monotonic() + TIMEOUT
                 print(f"[dispatcher] 两个 worker 已启动，测试执行时限 {TIMEOUT} 秒", flush=True)
             ever_started = True
@@ -234,12 +218,12 @@ def run_job():
         print("[dispatcher] phase=%s pods=%s" % (phase, states), flush=True)
         if phase in ("Completed", "Failed", "Aborted") or any(ph == "Failed" for _, ph in states):
             break
-        if BUILD and not ever_started and time.monotonic() - started_at > PENDING_TIMEOUT:
+        if not ever_started and PENDING_TIMEOUT > 0 and time.monotonic() - started_at > PENDING_TIMEOUT:
             print(f"[dispatcher] {PENDING_TIMEOUT} 秒内 worker 未全部启动", flush=True)
             break
         time.sleep(15)
     else:
-        print(f"[dispatcher] {'打包' if BUILD else '测试'}执行达到 {TIMEOUT} 秒时限", flush=True)
+        print(f"[dispatcher] 测试执行达到 {TIMEOUT} 秒时限", flush=True)
 
     rc = 0 if phase == "Completed" and all(ph == "Succeeded" for _, ph in states) and len(states) == NODES else 1
     pods = api(f"{POD_PATH}?labelSelector=app={NAME}")
@@ -273,12 +257,9 @@ def run_job():
 def main():
     if not IMAGE or not STAGE or not NAME:
         sys.exit("MN_IMAGE / MN_STAGE / MN_NAME 必须设置")
-    if MODE not in ("build", "test"):
-        sys.exit("MN_MODE 必须是 build 或 test")
-    if not BUILD:
-        for name, value in (("CPU_KERNEL_NUM", CPU_KERNEL_NUM or "32"), ("TEST_RDMA_COUNT", RDMA_COUNT)):
-            if not re.fullmatch(r"[1-9][0-9]*", value):
-                sys.exit(f"{name} 必须是正整数，当前值为 {value!r}")
+    for name, value in (("CPU_KERNEL_NUM", CPU_KERNEL_NUM or "32"), ("TEST_RDMA_COUNT", RDMA_COUNT)):
+        if not re.fullmatch(r"[1-9][0-9]*", value):
+            sys.exit(f"{name} 必须是正整数，当前值为 {value!r}")
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
     print(f"[dispatcher] job={NAME} nodes={NODES} cards/node={CARDS} image={IMAGE}", flush=True)
@@ -571,10 +552,16 @@ BASH
     export ROCSHMEM_TEST_DIR=/opt/rocshmem/bin/rocshmem
     export ROCSHMEM_TEST_LOG_DIR=/patch/test_log
     mkdir -p /patch/test_log
+    local cards="${MN_CARDS:-8}"
+    local -a rank_limit=()
+    if (( cards < 8 )); then
+        # 每节点少于 8 卡时，单机用例限制为每节点卡数，跨机用例限制为双机总卡数。
+        read -r -a rank_limit <<< "--limit-ranks ${cards},$((cards * 2))"
+    fi
     timeout --signal=TERM --kill-after=30s "$TEST_TIMEOUT" \
         /opt/rocshmem/share/rocshmem/run_ctest.sh "$MN_SUITE" \
             --host "${H0},${H1}" --topo /home/topo.config --ib-gid-index "$GID_INDEX" \
-            --limit-ranks 4,8
+            "${rank_limit[@]}"
 }
 
 collect_logs() {

@@ -171,22 +171,6 @@ if [[ "$#" -eq 0 ]]; then
     exit 0
 fi
 
-if [[ "${1:-}" == __ci_build ]]; then
-    : "${KUBERNETES_SERVICE_HOST:?expected a build pod}"
-    : "${MN_STAGE:?}" "${ROCSHMEM_PACKAGE_SHA:?}"
-    # Keep the build output on shared storage before Kubernetes can rotate its logs.
-    (
-        bash "$MN_STAGE/prepare_env.sh"
-        ROCSHMEM_PACKAGE_BUNDLE="$MN_STAGE/source.bundle" \
-            ROCSHMEM_PACKAGE_OUTPUT=/tmp/rocshmem-run-artifacts \
-            bash "$MN_STAGE/build_package.sh"
-        package_stage="$(mktemp -d "$MN_STAGE/.packages.XXXXXX")"
-        cp -R /tmp/rocshmem-run-artifacts/. "$package_stage/"
-        mv -T "$package_stage" "$MN_STAGE/packages"
-    ) 2>&1 | tee -- "$MN_STAGE/build.log"
-    exit 0
-fi
-
 if [[ "$#" -ne 1 || "$1" != --docker ]]; then
     echo "Usage: bash $0 [--docker]" >&2
     exit 2
