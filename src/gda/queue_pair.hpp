@@ -155,6 +155,28 @@ class QueuePair {
   char *const *base_heap{nullptr};
   char *const *base_heap_hdp{nullptr};
 
+  uintptr_t local_heap_base{0};
+  size_t local_heap_size{0};
+  uintptr_t local_hdp_heap_base{0};
+  size_t local_hdp_heap_size{0};
+
+  // Match the local SGE to its registered heap, for both RDMA reads and writes.
+  // Preserve the caller's selection for buffers outside the two heap ranges.
+  __device__ __forceinline__ uint32_t select_local_lkey(
+      uintptr_t addr, size_t length, bool primary_fallback = false) const {
+    const uintptr_t primary_offset = addr - local_heap_base;
+    if (addr >= local_heap_base && primary_offset < local_heap_size &&
+        length <= local_heap_size - primary_offset) {
+      return lkey;
+    }
+    const uintptr_t hdp_offset = addr - local_hdp_heap_base;
+    if (addr >= local_hdp_heap_base && hdp_offset < local_hdp_heap_size &&
+        length <= local_hdp_heap_size - hdp_offset) {
+      return lkey_hdp;
+    }
+    return primary_fallback ? lkey : lkey_hdp;
+  }
+
  private:
   /**
    * @brief Helper method to build work requests for the send queue.

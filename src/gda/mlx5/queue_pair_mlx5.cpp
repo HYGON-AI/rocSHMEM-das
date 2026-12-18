@@ -169,10 +169,7 @@ __device__ __forceinline__ void QueuePair::mlx5_build_rma_wqe(
   if (size <= inline_threshold && opcode == gda_op_rdma_write) {
     seg_build.update_inl_data_seg(reinterpret_cast<const void*>(laddr), size);
   } else {
-    if (flag == 0)
-      seg_build.update_data_seg(laddr, size, lkey_hdp);
-    else
-      seg_build.update_data_seg(laddr, size, lkey);
+    seg_build.update_data_seg(laddr, size, select_local_lkey(laddr, size, flag != 0));
   }
 }
 
