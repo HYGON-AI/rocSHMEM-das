@@ -5,7 +5,8 @@ on:
     branches: [develop]
     types: [opened, synchronize, reopened, ready_for_review, labeled]
   schedule:
-    - cron: "0 18 1 * *"
+    # Weekly full test on 16 cards (2 nodes x 8): Saturday 04:00 Beijing time.
+    - cron: "0 20 * * 5"
   workflow_dispatch:
     inputs:
       suite:
@@ -124,7 +125,7 @@ jobs:
       image: ${{ needs.authorize.outputs.image }}
       package_artifact: ${{ steps.package.outputs.artifact }}
     runs-on: hygon-build
-    timeout-minutes: 120
+    timeout-minutes: 150
     container:
       image: ${{ needs.authorize.outputs.image }}
     env:
@@ -216,13 +217,21 @@ jobs:
     concurrency:
       group: rocshmem-multinode-k8s
       cancel-in-progress: false
-    runs-on: ${{ vars.ROCSHMEM_K8S_RUNNER || 'hygon-bw1100-16card' }}
+    runs-on: >-
+      ${{ github.event.schedule == '0 20 * * 5'
+          && vars.ROCSHMEM_K8S_16CARD_RUNNER
+          || vars.ROCSHMEM_K8S_8CARD_RUNNER }}
     # This self-hosted job stays active while the Volcano job waits for both nodes.
     timeout-minutes: 7200
     container:
-      image: ${{ vars.ROCSHMEM_K8S_DISPATCHER_IMAGE || '10.16.1.152:5000/hcu/base/dtk:26.10-rockylinux8.6-py3.12' }}
+      image: ${{ needs.build-package.outputs.image }}
     env:
       MN_IMAGE: ${{ needs.build-package.outputs.image }}
+      # Cards per node: weekly full runs and normal PR runs use separate variables.
+      MN_CARDS: >-
+        ${{ github.event.schedule == '0 20 * * 5'
+            && vars.ROCSHMEM_K8S_WEEKLY_CARDS
+            || vars.ROCSHMEM_K8S_PR_CARDS }}
       CPU_KERNEL_NUM: ${{ vars.CPU_KERNEL_NUM }}
       TEST_MEMORY_REQUEST: ${{ vars.TEST_MEMORY_REQUEST }}
       TEST_MEMORY_LIMIT: ${{ vars.TEST_MEMORY_LIMIT }}
@@ -231,8 +240,10 @@ jobs:
       SHCA_TOOLS_RPM_BASE_URL: ${{ vars.SHCA_TOOLS_RPM_BASE_URL }}
       ROCSHMEM_CI_ROCKY_REPO: https://mirrors.ustc.edu.cn/rocky/8
       ROCSHMEM_CI_GID_INDEX: "3"
-      MN_TIMEOUT: "20700"
-      ROCSHMEM_CI_TEST_TIMEOUT: "16200"
+      # Weekly: wait up to 36 hours for cards, then at most 6 hours of test.
+      MN_PENDING_TIMEOUT: ${{ github.event.schedule == '0 20 * * 5' && '129600' || '' }}
+      MN_TIMEOUT: ${{ github.event.schedule == '0 20 * * 5' && '21600' || '20700' }}
+      ROCSHMEM_CI_TEST_TIMEOUT: ${{ github.event.schedule == '0 20 * * 5' && '21600' || '16200' }}
     steps:
       - name: Checkout the workflow revision for Kubernetes dispatch
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
