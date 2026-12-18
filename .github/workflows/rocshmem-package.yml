@@ -124,7 +124,10 @@ jobs:
           cp -- "${packages[0]}" "$host_copy_temp"
           chmod 0755 "$host_copy_temp"
           cmp -- "${packages[0]}" "$host_copy_temp"
-          ln -T -- "$host_copy_temp" "$host_package"
+          [[ ! -e "$host_package" && ! -L "$host_package" ]] || {
+            echo "ERROR: refusing to overwrite existing host package: $host_package" >&2; exit 1;
+          }
+          mv -T -- "$host_copy_temp" "$host_package"
           printf 'host_package_path=%s\n' "$host_package" >> build-info.txt
           sha256sum "$host_package"
           echo "Host package published: $host_package"
