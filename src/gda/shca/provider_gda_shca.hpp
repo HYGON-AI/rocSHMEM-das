@@ -4,9 +4,15 @@
 #ifndef LIBRARY_SRC_GDA_SHCA_GDA_PROVIDER_HPP_
 #define LIBRARY_SRC_GDA_SHCA_GDA_PROVIDER_HPP_
 
+#include "rocshmem/rocshmem_config.h"
+
+#if defined(SHCA_GENERAL_DRIVER)
+#include "shca_dv_core.hpp"
+#else
 extern "C" {
 #include <infiniband/shca_dv.h>
 }
+#endif
 
 typedef union shca_db_reg {
   uint64_t *ptr;

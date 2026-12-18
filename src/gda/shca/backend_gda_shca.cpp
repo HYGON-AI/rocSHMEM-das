@@ -26,11 +26,12 @@ int GDABackend::shca_dv_dl_init() {
 }
 
 void GDABackend::shca_initialize_gpu_qp(QueuePair* gpu_qp, int conn_num) {
-  shca_dv_cq cq_out;
-  shca_dv_obj shca_obj;
+  shca_dv_cq cq_out{};
+  shca_dv_obj shca_obj{};
   shca_obj.cq.in = cqs[conn_num];
   shca_obj.cq.out = &cq_out;
-  shcadv.init_obj(&shca_obj, SHCA_DV_OBJ_CQ);
+  int err = shcadv.init_obj(&shca_obj, SHCA_DV_OBJ_CQ);
+  CHECK_ZERO(err, "shca_dv_init_obj (CQ)");
   dump_shcadv_cq(&cq_out, conn_num);
 
   gpu_qp->shca_cq_buf = reinterpret_cast<shca_cqe64*>(cq_out.buf);
@@ -38,10 +39,11 @@ void GDABackend::shca_initialize_gpu_qp(QueuePair* gpu_qp, int conn_num) {
   gpu_qp->shca_cq_log_cnt = log2(cq_out.cqe_cnt);
   gpu_qp->shca_cq_dbrec = reinterpret_cast<uint32_t*>(cq_out.dbrec);
 
-  shca_dv_qp qp_out;
+  shca_dv_qp qp_out{};
   shca_obj.qp.in = qps[conn_num];
   shca_obj.qp.out = &qp_out;
-  shcadv.init_obj(&shca_obj, SHCA_DV_OBJ_QP);
+  err = shcadv.init_obj(&shca_obj, SHCA_DV_OBJ_QP);
+  CHECK_ZERO(err, "shca_dv_init_obj (QP)");
   dump_shcadv_qp(&qp_out, conn_num);
 
   gpu_qp->shca_dbrec = reinterpret_cast<uint32_t*>(&qp_out.dbrec[1]);
