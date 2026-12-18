@@ -384,29 +384,7 @@ __device__ uint64_t QueuePair::shca_post_wqe_amo(
 }
 
 __device__ void QueuePair::shca_quiet_single() {
-  while (true) {
-    uint64_t completed = __hip_atomic_load(&quiet_completed, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
-    uint64_t posted = __hip_atomic_load(&quiet_posted, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
-    if (completed == posted) return;
-
-    uint64_t cq_index = completed % cq_cnt;
-    volatile shca_cqe64 *cqe = &shca_cq_buf[cq_index];
-    uint8_t owner_bit = (completed >> cq_log_cnt) & 1;
-    uint8_t own_se_op;
-    do {
-      own_se_op = *((volatile uint8_t*)&cqe->own_se_op);
-    } while ((own_se_op & 1) == owner_bit ||
-             (own_se_op >> 4) == SHCA_CQE_INVALID);
-
-    shca_check_cqe_error(cqe, own_se_op >> 4, completed);
-    uint16_t wqe_counter = *((volatile uint16_t*)&cqe->wqe_counter);
-    uint64_t wqe_id = outstanding_wqes[wqe_counter];
-    *((volatile uint8_t*)&cqe->own_se_op) = static_cast<uint8_t>((SHCA_CQE_INVALID << 4) | owner_bit);
-    __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    *cq_dbrec = static_cast<uint32_t>(completed + 1);
-    __hip_atomic_fetch_max(&sq_sunk, wqe_id + 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-    __hip_atomic_store(&quiet_completed, completed + 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-  }
+  shca_quiet();
 }
 
 }  // namespace rocshmem
