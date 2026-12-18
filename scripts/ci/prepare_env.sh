@@ -40,12 +40,12 @@ prepare_environment() {
     fi
 
     # SHCA supplies its own verbs development files.
-    if ! rpm -q shca-tools; then
+    if ! rpm -q --quiet shca-tools; then
         : "${SHCA_TOOLS_RPM_BASE_URL:?missing repository variable SHCA_TOOLS_RPM_BASE_URL}"
         local shca_rpm=/tmp/shca-tools-0.0.1_rocky8.10-1.x86_64.rpm
         local shca_rpm_url="${SHCA_TOOLS_RPM_BASE_URL%/}/${shca_rpm##*/}"
         ensure_rocky_packages ca-certificates curl
-        curl --fail --location --retry 3 --proto '=http,https' \
+        curl --silent --show-error --fail --location --retry 3 --proto '=http,https' \
             --proto-redir '=http,https' --output "$shca_rpm" -- "$shca_rpm_url"
         # Only the RPM tested on Rocky 8.6 may bypass its 8.10 install scripts.
         printf '%s  %s\n' 612619ad3f57f7be31117c3c926ccecde1a447e3cf9d466d1506e31cec8241d1 "$shca_rpm" |
