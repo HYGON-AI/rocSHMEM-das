@@ -5,7 +5,7 @@
 set -Eeuo pipefail
 
 # The GitHub runner schedules the job. Worker pods run the test path below.
-if [[ "${1:-}" == dispatch && "${MN_CARDS_PER_NODE:-}" == "4" ]]; then
+if [[ "${1:-}" == dispatch && "${MN_CARDS:-}" == "4" ]]; then
     printf -v MN_CMD 'export %q; ' \
         "MN_STAGE=${MN_STAGE}" \
         "MN_SUITE=${MN_SUITE}" \
