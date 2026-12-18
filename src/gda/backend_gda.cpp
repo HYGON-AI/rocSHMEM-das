@@ -1054,6 +1054,10 @@ void GDABackend::setup_gpu_qps() {
   for (size_t i = 0; i < qp_objs_count; i++) {
     new (&host_qps[i]) QueuePair(pd_orig, gda_provider);
     host_qps[i].link_down = qp_needs_connect(i) ? 0 : 1;
+    host_qps[i].local_heap_base = reinterpret_cast<uintptr_t>(heap.get_local_heap_base());
+    host_qps[i].local_heap_size = heap.get_size();
+    host_qps[i].local_hdp_heap_base = reinterpret_cast<uintptr_t>(heap.get_local_heap_base_hdp());
+    host_qps[i].local_hdp_heap_size = heap.get_size_hdp();
     CHECK_HIP(hipMemcpy(&gpu_qps[i], &host_qps[i], sizeof(QueuePair), hipMemcpyDefault));
 
     initialize_gpu_qp(&gpu_qps[i], i);
