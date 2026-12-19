@@ -5,6 +5,37 @@
 set -Eeuo pipefail
 
 # The GitHub runner schedules the job. Worker pods run the test path below.
+if [[ "${1:-}" == dispatch && "${MN_CARDS:-}" == "4" ]]; then
+    printf -v MN_CMD 'export %q; ' \
+        "MN_STAGE=${MN_STAGE}" \
+        "MN_SUITE=${MN_SUITE}" \
+        "MN_PACKAGE_DIR=${MN_PACKAGE_DIR}" \
+        "PIP_INDEX_URL=${PIP_INDEX_URL}" \
+        "SHCA_TOOLS_RPM_BASE_URL=${SHCA_TOOLS_RPM_BASE_URL}" \
+        "ROCSHMEM_CI_ROCKY_REPO=${ROCSHMEM_CI_ROCKY_REPO}" \
+        "ROCSHMEM_CI_GID_INDEX=${ROCSHMEM_CI_GID_INDEX}" \
+        "ROCSHMEM_CI_TEST_TIMEOUT=${ROCSHMEM_CI_TEST_TIMEOUT}"
+
+    # MN_CMD is executed later inside each worker pod by mn-dispatch.py, so the
+    # variables and quotes below must remain unexpanded and unescaped here.
+    # shellcheck disable=SC2016,SC2089
+    MN_CMD+='export MY_POD_IP="${MN_POD_IP:?}"; '
+    # shellcheck disable=SC2089
+    MN_CMD+='exec bash "$MN_STAGE/test_cross_node.sh"'
+    # shellcheck disable=SC2090
+    export MN_CMD
+
+    rc=0
+    python3 /script/mn-dispatch.py || rc=$?
+
+    for rank in 0 1; do
+        if [[ -d "$MN_STAGE/logs-$rank" ]]; then
+            cp -a "$MN_STAGE/logs-$rank" "$MN_LOG_DIR/"
+        fi
+    done
+
+    exit "$rc"
+fi
 if [[ "${1:-}" == dispatch ]]; then
     exec python3 - <<'PYTHON'
 """多机 CI 调度器：在 ci-multinode 里创建两个 worker 的 Volcano Job，
