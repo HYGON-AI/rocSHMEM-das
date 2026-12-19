@@ -117,8 +117,30 @@ void GDABackend::mlx5_initialize_gpu_qp(QueuePair* gpu_qp, int conn_num) {
   int hip_dev_id{-1};
   CHECK_HIP(hipGetDevice(&hip_dev_id));
   void* gpu_ptr{nullptr};
-  rocm_memory_lock_to_fine_grain(qp_out.bf.reg, qp_out.bf.size * 2, &gpu_ptr, hip_dev_id);
+  if (qp_out.bf.size > 0) {
+    rocm_memory_lock_to_fine_grain(qp_out.bf.reg, qp_out.bf.size * 2, &gpu_ptr, hip_dev_id);
+  } else {
+    rocm_memory_lock_to_fine_grain(qp_out.bf.reg, 8, &gpu_ptr, hip_dev_id);
+  }
+  gpu_qp->mlx5_bf_bufsize = qp_out.bf.size;
   gpu_qp->db.ptr = reinterpret_cast<uint64_t*>(gpu_ptr);
+
+  // Multiple QPs may share the same BlueFlame / UAR register under libmlx5.
+  // Share one GPU spinlock + BF toggle offset per unique bf.reg address.
+  uintptr_t uar_key = reinterpret_cast<uintptr_t>(qp_out.bf.reg);
+  QueuePair::Mlx5UarState* uar_st{nullptr};
+  {
+    std::lock_guard<std::mutex> lk(mlx5_uar_map_mu_);
+    auto it = mlx5_uar_state_map_.find(uar_key);
+    if (it == mlx5_uar_state_map_.end()) {
+      CHECK_HIP(hipMalloc(reinterpret_cast<void**>(&uar_st), sizeof(QueuePair::Mlx5UarState)));
+      CHECK_HIP(hipMemset(uar_st, 0, sizeof(QueuePair::Mlx5UarState)));
+      mlx5_uar_state_map_[uar_key] = uar_st;
+    } else {
+      uar_st = it->second;
+    }
+  }
+  gpu_qp->mlx5_uar_state = uar_st;
 }
 
 }  // namespace rocshmem

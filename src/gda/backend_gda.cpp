@@ -1077,6 +1077,16 @@ void GDABackend::cleanup_gpu_qps() {
 
   CHECK_HIP(hipFree(gpu_qps));
   gpu_qps = nullptr;
+
+  {
+    std::lock_guard<std::mutex> lk(mlx5_uar_map_mu_);
+    for (auto &kv : mlx5_uar_state_map_) {
+      if (kv.second != nullptr) {
+        CHECK_HIP(hipFree(kv.second));
+      }
+    }
+    mlx5_uar_state_map_.clear();
+  }
 }
 
 //TODO this ifdef sequence should go in a nic-specific file, like it is for bnxt, maybe whats above too?

@@ -30,15 +30,49 @@
 
 namespace rocshmem {
 
+__device__ __forceinline__ void QueuePair::mlx5_check_cqe_error(
+    const volatile mlx5_cqe64 *cqe, uint8_t opcode, uint64_t cq_index) {
+  if (opcode == MLX5_CQE_REQ_ERR || opcode == MLX5_CQE_RESP_ERR ||
+      opcode == MLX5_CQE_SIG_ERR) {
+    const volatile mlx5_err_cqe *ecqe = reinterpret_cast<const volatile mlx5_err_cqe*>(cqe);
+    uint16_t wqe_be = ecqe->wqe_counter;
+    uint16_t wqe = __builtin_bswap16(wqe_be);
+    printf("rocshmem::gda: MLX5 CQE error qp=%u cq=%llu opcode=%u "
+           "syndrome=0x%x vendor_synd=0x%x wqe=%u\n",
+           qp_num, (unsigned long long)cq_index, (unsigned)opcode,
+           (unsigned)ecqe->syndrome, (unsigned)ecqe->vendor_err_synd,
+           (unsigned)wqe);
+    abort();
+  }
+}
+
 __device__ void QueuePair::mlx5_ring_doorbell(uint64_t db_val, uint64_t my_sq_counter) {
-  swap_endian_store(const_cast<uint32_t*>(dbrec), (uint32_t)my_sq_counter);
-  __atomic_signal_fence(__ATOMIC_SEQ_CST);
+  __hip_atomic_store(const_cast<uint32_t*>(dbrec),
+                     __builtin_bswap32(static_cast<uint32_t>(my_sq_counter & 0xFFFFu)),
+                     __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+  __threadfence_system();
 
-  __hip_atomic_store(db.ptr, db_val, __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
-  uint64_t db_uint = __hip_atomic_load(&db.uint, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-  db_uint ^= 0x100;
-
-  __hip_atomic_store(&db.uint, db_uint, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+  Mlx5UarState* uar = mlx5_uar_state;
+  if (uar != nullptr) {
+    while (__hip_atomic_exchange(&uar->lock, 1u, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != 0u) {
+    }
+    uint64_t base_addr = db.uint;
+    uint32_t off = (mlx5_bf_bufsize > 0) ? uar->bf_offset : 0u;
+    uint64_t* target = reinterpret_cast<uint64_t*>(base_addr ^ static_cast<uint64_t>(off));
+    __hip_atomic_store(target, db_val, __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
+    if (mlx5_bf_bufsize > 0) {
+      uar->bf_offset = off ^ 0x100u;
+    }
+    __threadfence_system();
+    __hip_atomic_store(&uar->lock, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+  } else {
+    __hip_atomic_store(db.ptr, db_val, __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
+    if (mlx5_bf_bufsize > 0) {
+      uint64_t db_uint = __hip_atomic_load(&db.uint, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      db_uint ^= 0x100;
+      __hip_atomic_store(&db.uint, db_uint, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+  }
 }
 
 __device__ void QueuePair::mlx5_quiet() {
@@ -89,37 +123,43 @@ __device__ void QueuePair::mlx5_quiet() {
       bool vote_failed{true};
 
       while (vote_failed) {
-        op_own = *((volatile uint8_t*)&cqe_entry->op_own);
-        bool my_ownership_vote = (op_own & 1) == owner_bit;
-        bool my_opcode_vote = (op_own >> 4) != MLX5_CQE_INVALID;
-        uint64_t votes = __ballot(my_ownership_vote && my_opcode_vote);
-        vote_failed = __popcll(votes) < quiet_amount;
-        if (!vote_failed) {
+        op_own = __hip_atomic_load(const_cast<uint8_t*>(&cqe_entry->op_own),
+                                   __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+        bool cqe_ready = ((op_own & 1) == owner_bit) &&
+                         ((op_own >> 4) != MLX5_CQE_INVALID);
+        if (cqe_ready) {
           be_wqe_counter = *((volatile uint16_t*)&cqe_entry->wqe_counter);
+          mlx5_check_cqe_error(cqe_entry, op_own >> 4, my_cq_consumer);
         }
+        uint64_t votes = __ballot(cqe_ready);
+        vote_failed = __popcll(votes) < quiet_amount;
       }
 
       uint16_t wqe_counter;
       swap_endian_store(const_cast<uint16_t*>(&wqe_counter), reinterpret_cast<uint16_t>(be_wqe_counter));
-      uint64_t wqe_id =  outstanding_wqes[wqe_counter];
+      uint64_t wqe_id = outstanding_wqes[wqe_counter % OUTSTANDING_TABLE_SIZE];
       __hip_atomic_fetch_max(&wqe_broadcast[wavefront_id], wqe_id, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
       uint8_t mlx5_invld_bits = MLX5_CQE_INVALID << 4 | owner_bit;
       *((volatile uint8_t*)&cqe_entry->op_own) = mlx5_invld_bits;
       __atomic_signal_fence(__ATOMIC_SEQ_CST);
     }
+    __syncwarp(activemask);
     if (is_leader) {
       uint64_t completed {0};
       do {
         completed = __hip_atomic_load(&quiet_completed, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
       } while (completed != wave_cq_consumer);
 
-      swap_endian_store(const_cast<uint32_t*>(cq_dbrec), (uint32_t)(wave_cq_consumer + quiet_amount));
+      __hip_atomic_store(const_cast<uint32_t*>(cq_dbrec),
+                         __builtin_bswap32(static_cast<uint32_t>((wave_cq_consumer + quiet_amount) & 0xFFFFFFu)),
+                         __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
       __atomic_signal_fence(__ATOMIC_SEQ_CST);
 
       uint64_t sunk_wqe_id = wqe_broadcast[wavefront_id];
-      __hip_atomic_fetch_max(&sq_sunk, sunk_wqe_id, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      __hip_atomic_fetch_max(&sq_sunk, sunk_wqe_id + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
       __hip_atomic_fetch_add((uint64_t*)&quiet_completed, quiet_amount, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
     }
+    __syncwarp(activemask);
   }
 }
 
@@ -147,7 +187,7 @@ __device__ __forceinline__ void QueuePair::mlx5_wait_for_free_sq_slots(
     uint64_t num_entries_until_wave_last_entry =
         wave_sq_counter + num_active_lanes - db_touched;
 
-    if (num_free_entries > num_entries_until_wave_last_entry) {
+    if (num_free_entries >= num_entries_until_wave_last_entry) {
       break;
     }
 
@@ -229,6 +269,8 @@ __device__ void QueuePair::mlx5_post_wqe_rma(int32_t size, uintptr_t laddr,
   mlx5_build_rma_wqe(my_sq_counter, my_sq_index, laddr, raddr, size, opcode, flag);
 
   __atomic_signal_fence(__ATOMIC_SEQ_CST);
+  __threadfence_system();
+  __syncwarp(activemask);
 
   // 4. Leader flushes HDP and rings doorbell for the wave.
   //    gpuHdpReg 在 ROCSHMEM_DISABLE_HDP_FLUSH=1 或属性查询失败时为 nullptr，
@@ -320,9 +362,14 @@ __device__ uint64_t QueuePair::mlx5_post_wqe_amo(int32_t size,
                      wave_fetch_atomic + my_logical_lane_id);
 
   __atomic_signal_fence(__ATOMIC_SEQ_CST);
+  __threadfence_system();
+  __syncwarp(activemask);
 
-  // 4. Leader rings doorbell for the wave
+  // 4. Leader flushes HDP and rings doorbell for the wave
   if (is_leader) {
+    if (gpuHdpReg != nullptr) {
+      __hip_atomic_store(reinterpret_cast<uint32_t*>(gpuHdpReg), (uint32_t)0x1, __ATOMIC_SEQ_CST, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
     mlx5_ring_doorbell(wave_sq_counter, num_wqes);
   }
 
