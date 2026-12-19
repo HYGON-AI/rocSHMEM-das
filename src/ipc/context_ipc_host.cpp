@@ -49,10 +49,21 @@ __host__ IPCHostContext::IPCHostContext(Backend *backend,
                   hipMemcpyDeviceToHost));
 
   ipcImpl_.ipc_bases = ipc_bases;
+
+  char** ipc_bases_hdp = nullptr;
+  if (b->ipcImpl.ipc_bases_hdp != nullptr) {
+    ipc_bases_hdp = new char*[b->ipcImpl.shm_size];
+    CHECK_HIP(hipMemcpy(ipc_bases_hdp,
+                    b->ipcImpl.ipc_bases_hdp,
+                    b->ipcImpl.shm_size * sizeof(char *),
+                    hipMemcpyDeviceToHost));
+  }
+  ipcImpl_.ipc_bases_hdp = ipc_bases_hdp;
 }
 
 __host__ IPCHostContext::~IPCHostContext() {
   delete[] ipcImpl_.ipc_bases;
+  delete[] ipcImpl_.ipc_bases_hdp;
 
   host_interface->release_window_context(context_window_info);
 }
@@ -91,6 +102,14 @@ __host__ void *IPCHostContext::shmem_ptr(const void *dest, int pe) {
   uint64_t L_offset = reinterpret_cast<char *>(dst) - ipcImpl_.ipc_bases[my_pe];
   ret = ipcImpl_.ipc_bases[pe] + L_offset;
   return ret;
+}
+
+__host__ void *IPCHostContext::shmem_ptr_hdp(const void *dest, int pe) {
+  if (ipcImpl_.ipc_bases_hdp == nullptr)
+    return shmem_ptr(dest, pe);
+  void *dst = const_cast<void *>(dest);
+  uint64_t L_offset = reinterpret_cast<char *>(dst) - ipcImpl_.ipc_bases_hdp[my_pe];
+  return ipcImpl_.ipc_bases_hdp[pe] + L_offset;
 }
 
 __host__ void IPCHostContext::sync_all() {
