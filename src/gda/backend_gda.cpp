@@ -1048,11 +1048,16 @@ void GDABackend::setup_gpu_qps() {
 
   CHECK_HIP(hipMalloc(&gpu_qps, qp_objs_mem_size));
 
+  size_t outstanding_pool_bytes = qp_objs_count * QueuePair::OUTSTANDING_TABLE_SIZE * sizeof(uint64_t);
+  CHECK_HIP(hipMalloc(&outstanding_wqes_pool_, outstanding_pool_bytes));
+  CHECK_HIP(hipMemset(outstanding_wqes_pool_, 0, outstanding_pool_bytes));
+
   host_qps = (QueuePair*) malloc(qp_objs_mem_size);
   CHECK_NNULL(host_qps, "malloc (host_qps)");
 
   for (size_t i = 0; i < qp_objs_count; i++) {
     new (&host_qps[i]) QueuePair(pd_orig, gda_provider);
+    host_qps[i].outstanding_wqes = outstanding_wqes_pool_ + i * QueuePair::OUTSTANDING_TABLE_SIZE;
     host_qps[i].link_down = qp_needs_connect(i) ? 0 : 1;
     host_qps[i].local_heap_base = reinterpret_cast<uintptr_t>(heap.get_local_heap_base());
     host_qps[i].local_heap_size = heap.get_size();
@@ -1077,6 +1082,11 @@ void GDABackend::cleanup_gpu_qps() {
 
   CHECK_HIP(hipFree(gpu_qps));
   gpu_qps = nullptr;
+
+  if (outstanding_wqes_pool_ != nullptr) {
+    CHECK_HIP(hipFree(outstanding_wqes_pool_));
+    outstanding_wqes_pool_ = nullptr;
+  }
 }
 
 //TODO this ifdef sequence should go in a nic-specific file, like it is for bnxt, maybe whats above too?

@@ -118,7 +118,11 @@ __device__ void QueuePair::mlx5_quiet() {
 
       uint64_t sunk_wqe_id = wqe_broadcast[wavefront_id];
       __hip_atomic_fetch_max(&sq_sunk, sunk_wqe_id, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-      __hip_atomic_fetch_add((uint64_t*)&quiet_completed, quiet_amount, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      __hip_atomic_fetch_add((uint64_t*)&quiet_completed, quiet_amount, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+      if (ctx_quiet_inflight != nullptr) {
+        __hip_atomic_fetch_add(ctx_quiet_inflight, static_cast<uint64_t>(0) - static_cast<uint64_t>(quiet_amount),
+          __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+      }
     }
   }
 }
@@ -193,11 +197,15 @@ __device__ __forceinline__ void QueuePair::mlx5_ring_doorbell(
 
   mlx5_ring_doorbell(*ctrl_wqe_8B_for_db, wave_sq_counter + num_wqes);
 
+  if (ctx_quiet_inflight != nullptr) {
+    __hip_atomic_fetch_add(ctx_quiet_inflight, static_cast<uint64_t>(num_wqes),
+      __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+  }
   __hip_atomic_fetch_add((uint64_t*)&quiet_posted, num_wqes,
-    __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 
   __hip_atomic_store(&sq_db_touched, wave_sq_counter + num_wqes,
-    __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
 
 __device__ void QueuePair::mlx5_post_wqe_rma(int32_t size, uintptr_t laddr,

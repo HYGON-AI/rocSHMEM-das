@@ -352,6 +352,7 @@ class GDAContext : public Context {
    * @brief Total number of Queue Pairs allocated = num_qps_per_pe * num_pes
    */
   uint32_t num_qps {1};
+  uint64_t *quiet_inflight_ptr_{nullptr};
 
  public:
   QueuePair *qps{nullptr};

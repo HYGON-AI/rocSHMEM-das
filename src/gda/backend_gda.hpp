@@ -113,6 +113,7 @@ class GDABackend : public Backend {
   uint32_t inline_threshold = 8;
   QueuePair *host_qps = nullptr;
   QueuePair *gpu_qps = nullptr;
+  uint64_t *outstanding_wqes_pool_ = nullptr;
   std::vector<ibv_qp*> qps;
   std::vector<ibv_cq*> cqs;
   std::vector<dest_info_t> dest_info;

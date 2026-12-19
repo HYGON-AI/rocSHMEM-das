@@ -55,9 +55,15 @@ __host__ GDAContext::GDAContext(Backend *b, unsigned int ctx_id, int gda_provide
   int offset = num_pes * (ctx_id > 0) * (num_qps_per_pe_default_ctx + num_qps_per_pe_usr_ctx * (ctx_id - 1));
   CHECK_HIP(hipMemcpy(qps, &backend->gpu_qps[offset], num_qps * sizeof(QueuePair), hipMemcpyDefault));
 
+  if (gda_provider == GDAProvider::MLX5) {
+    CHECK_HIP(hipMalloc(&quiet_inflight_ptr_, sizeof(uint64_t)));
+    CHECK_HIP(hipMemset(quiet_inflight_ptr_, 0, sizeof(uint64_t)));
+  }
+
   for (int i = 0; i < num_qps; i++) {
     qps[i].base_heap = base_heap;
     qps[i].base_heap_hdp = base_heap_hdp;
+    qps[i].ctx_quiet_inflight = quiet_inflight_ptr_;
   }
 
   ipcImpl_.ipc_bases = backend->ipcImpl.ipc_bases;
@@ -152,6 +158,10 @@ __device__ uint64_t GDAContext::get_p2p_ptr_hdp(void *dest, int rank, int dst_ra
 
 __host__ GDAContext::~GDAContext() {
   CHECK_HIP(hipFree(qps));
+  if (quiet_inflight_ptr_ != nullptr) {
+    CHECK_HIP(hipFree(quiet_inflight_ptr_));
+    quiet_inflight_ptr_ = nullptr;
+  }
 }
 
 __device__ void GDAContext::ctx_create() {
@@ -202,18 +212,30 @@ __device__ void GDAContext::getmem_nbi(void *dest, const void *source,
   qps[pe].get_nbi(dest, get_remote_ptr(source, pe), nelems, pe);
 }
 
-__device__ void GDAContext::fence() { //TODO: optimize
-  for (int i = 0; i < num_qps; i++) {
-    qps[i].quiet();
-  }
+__device__ void GDAContext::fence() {
+  quiet();
   __threadfence_system();
 }
 
 __device__ void GDAContext::fence(int pe) {
-  fence(); //TODO: optimize
+  fence();
 }
 
 __device__ void GDAContext::quiet() {
+  if (gda_provider_ == GDAProvider::MLX5 && quiet_inflight_ptr_ != nullptr) {
+    if (__hip_atomic_load(quiet_inflight_ptr_, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == 0) {
+      return;
+    }
+    for (int i = 0; i < num_qps; i++) {
+      if (qps[i].has_pending_quiet()) {
+        qps[i].quiet();
+        if (__hip_atomic_load(quiet_inflight_ptr_, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == 0) {
+          return;
+        }
+      }
+    }
+    return;
+  }
   for (int i = 0; i < num_qps; i++) {
     qps[i].quiet();
   }
@@ -224,12 +246,30 @@ __device__ void GDAContext::qp_quiet(size_t qp_idx) {
 }
 
 __device__ void GDAContext::quiet_wave() {
+  if (gda_provider_ == GDAProvider::MLX5 && quiet_inflight_ptr_ != nullptr) {
+    if (is_thread_zero_in_wave()) {
+      quiet();
+    }
+    return;
+  }
   for (int i = 0; i < num_qps; i++) {
     qps[i].quiet(QueuePair::WAVE);
   }
 }
 
 __device__ void GDAContext::pe_quiet(size_t pe) {
+  if (gda_provider_ == GDAProvider::MLX5 && quiet_inflight_ptr_ != nullptr) {
+    if (__hip_atomic_load(quiet_inflight_ptr_, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == 0) {
+      return;
+    }
+    for (int i = 0; i < num_qps_per_pe; i++) {
+      int qp_index = i * num_pes + pe;
+      if (qps[qp_index].has_pending_quiet()) {
+        qps[qp_index].quiet();
+      }
+    }
+    return;
+  }
   for(int i = 0; i < num_qps_per_pe; i++) {
     int qp_index = i * num_pes + pe;
     qps[qp_index].quiet();
