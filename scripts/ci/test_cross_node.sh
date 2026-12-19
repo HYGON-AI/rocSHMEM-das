@@ -16,8 +16,13 @@ if [[ "${1:-}" == dispatch && "${MN_CARDS:-}" == "4" ]]; then
         "ROCSHMEM_CI_GID_INDEX=${ROCSHMEM_CI_GID_INDEX}" \
         "ROCSHMEM_CI_TEST_TIMEOUT=${ROCSHMEM_CI_TEST_TIMEOUT}"
 
+    # MN_CMD is executed later inside each worker pod by mn-dispatch.py, so the
+    # variables and quotes below must remain unexpanded and unescaped here.
+    # shellcheck disable=SC2016,SC2089
     MN_CMD+='export MY_POD_IP="${MN_POD_IP:?}"; '
+    # shellcheck disable=SC2089
     MN_CMD+='exec bash "$MN_STAGE/test_cross_node.sh"'
+    # shellcheck disable=SC2090
     export MN_CMD
 
     rc=0
