@@ -20,7 +20,7 @@ if [[ "${1:-}" == dispatch && "${MN_CARDS:-}" == "4" ]]; then
     # variables and quotes below must remain unexpanded and unescaped here.
     # shellcheck disable=SC2016,SC2089
     MN_CMD+='export MY_POD_IP="${MN_POD_IP:?}"; '
-    # shellcheck disable=SC2089
+    # shellcheck disable=SC2016,SC2089
     MN_CMD+='exec bash "$MN_STAGE/test_cross_node.sh"'
     # shellcheck disable=SC2090
     export MN_CMD
