@@ -466,6 +466,9 @@ namespace envvar {
     extern const var<uint8_t> traffic_class;
     extern const var<bool> pcie_relaxed_ordering;
 
+    // Only non-XSC Ethernet ports use the RoCE service level range and default.
+    uint8_t parse_ib_sl(const char* value, bool use_roce_sl);
+
     // Number of QPs to create PE for the default context
     extern const var<size_t> num_qps_default_ctx;
     // Number of QPs to create per PE for each user context

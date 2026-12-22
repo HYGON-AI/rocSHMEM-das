@@ -24,10 +24,13 @@
 
 #include "envvar.hpp"
 
+#include <iostream>
 #include <istream>
 #include <list>
+#include <locale>
 #include <mutex>
 #include <ostream>
+#include <sstream>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -77,6 +80,28 @@ namespace envvar {
     const var<size_t> num_qps_per_pe_usr_ctx("NUM_QPS_PER_PE_USR_CTX", "", 1);
     const var<size_t> inline_threshold("RDMA_INLINE_THRESHOLD", "", 8);
     const var<bool> rail_only("RAIL_ONLY", "", false);
+
+    uint8_t parse_ib_sl(const char* value, bool use_roce_sl) {
+      const uint8_t default_sl = use_roce_sl ? 1 : 0;
+      if (!value) {
+        return default_sl;
+      }
+
+      const int max_sl = use_roce_sl ? 7 : 15;
+      std::istringstream input{value};
+      input.imbue(std::locale::classic());
+      input >> std::ws;
+      int sl = 0;
+      if (input.peek() != '-' && parser::parse_decimal<int>{}(input, sl) &&
+          sl <= max_sl && (input >> std::ws).eof()) {
+        return static_cast<uint8_t>(sl);
+      }
+
+      std::cerr << "Invalid ROCSHMEM_IB_SL='" << value
+                << "': expected a decimal integer in [0, " << max_sl
+                << "], using " << static_cast<int>(default_sl) << std::endl;
+      return default_sl;
+    }
   }  // namespace gda
 
   namespace _detail {

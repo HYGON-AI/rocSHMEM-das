@@ -170,6 +170,31 @@ TEST_F(EnvVarTestFixture, parse_unsigned_large) {
   EXPECT_EQ(var_.get_value(), var_.get_default());
 }
 
+TEST(EnvVarGdaTest, ib_sl_defaults) {
+  EXPECT_EQ(envvar::gda::parse_ib_sl(nullptr, true), 1);
+  EXPECT_EQ(envvar::gda::parse_ib_sl(nullptr, false), 0);
+}
+
+TEST(EnvVarGdaTest, ib_sl_roce) {
+  EXPECT_EQ(envvar::gda::parse_ib_sl("0", true), 0);
+  EXPECT_EQ(envvar::gda::parse_ib_sl("  +7 ", true), 7);
+  EXPECT_EQ(envvar::gda::parse_ib_sl("8", true), 1);
+}
+
+TEST(EnvVarGdaTest, ib_sl_infiniband_and_xsc) {
+  EXPECT_EQ(envvar::gda::parse_ib_sl("08", false), 8);
+  EXPECT_EQ(envvar::gda::parse_ib_sl("15", false), 15);
+  EXPECT_EQ(envvar::gda::parse_ib_sl("16", false), 0);
+}
+
+TEST(EnvVarGdaTest, ib_sl_invalid) {
+  for (const char* value : {"", " ", "-1", "-0", "0x3", "3x", "3 4", "0,007", "4294967296"}) {
+    SCOPED_TRACE(value);
+    EXPECT_EQ(envvar::gda::parse_ib_sl(value, true), 1);
+    EXPECT_EQ(envvar::gda::parse_ib_sl(value, false), 0);
+  }
+}
+
 TEST_F(EnvVarTestFixture, parse_bool_zero) {
   this->setenv("0");
   const envvar::var<bool> var_{this->var_name_, this->var_doc_};

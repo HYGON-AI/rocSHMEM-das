@@ -1286,31 +1286,23 @@ void GDABackend::modify_qps_init_to_rtr() {
     attr.max_dest_rd_atomic = 1;
   }
 
-  /*
-   * 不论 link_layer 报告什么都带 GRH，sl 默认 0
-   * （ROCSHMEM_IB_SL 可覆盖）。其他 provider 保持原逻辑。
-   */
-  bool use_grh = portinfo.link_layer == IBV_LINK_LAYER_ETHERNET;
-#if defined(GDA_XSC)
-  if (gda_provider == GDAProvider::XSC) {
-    use_grh = true;
+  const bool is_ethernet = portinfo.link_layer == IBV_LINK_LAYER_ETHERNET;
+  const bool is_xsc = gda_provider == GDAProvider::XSC;
+  const bool use_grh = is_ethernet || is_xsc;
+  const char* ib_sl = std::getenv("ROCSHMEM_IB_SL");
+  attr.ah_attr.sl = envvar::gda::parse_ib_sl(ib_sl, is_ethernet && !is_xsc);
+
+  // XSC requires both GRH and DLID regardless of the reported link layer.
+  if (is_xsc) {
+    attr.ah_attr.dlid = portinfo.lid;
   }
-#endif
 
   if (use_grh) {
     attr.ah_attr.grh.sgid_index = gid_index;
     attr.ah_attr.is_global      = 1;
     attr.ah_attr.grh.hop_limit  = 1;
-    attr.ah_attr.sl             = 1;
     attr.ah_attr.grh.traffic_class = envvar::gda::traffic_class;
   }
-#if defined(GDA_XSC)
-  if (gda_provider == GDAProvider::XSC) {
-    const char *user_sl = std::getenv("ROCSHMEM_IB_SL");
-    attr.ah_attr.sl = user_sl ? atoi(user_sl) : 0;
-    attr.ah_attr.dlid = portinfo.lid;
-  }
-#endif
 
   attr_mask = IBV_QP_STATE
             | IBV_QP_PATH_MTU
@@ -1352,8 +1344,11 @@ void GDABackend::modify_qps_init_to_rtr() {
 /* RTR 失败时打印全部路径参数，EINVAL 通常是 GID/MTU/sl/dlid 之一不合法 */
 void GDABackend::dump_rtr_attr(int qp_idx, struct ibv_qp_attr *attr, int attr_mask) {
   auto gid_str = [](const uint8_t *raw, char *buf) {
+    constexpr char hex[] = "0123456789abcdef";
     for (int b = 0; b < 16; b++) {
-      sprintf(buf + b * 3, "%02x%c", raw[b], b == 15 ? '\0' : ':');
+      buf[b * 3] = hex[raw[b] >> 4];
+      buf[b * 3 + 1] = hex[raw[b] & 0xf];
+      buf[b * 3 + 2] = b == 15 ? '\0' : ':';
     }
   };
   char sgid[48], dgid[48];

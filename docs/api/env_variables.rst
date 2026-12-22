@@ -88,6 +88,15 @@ control the behavior of rocSHMEM.
       - ``0``
       - The traffic class number.
 
+    * - | ``ROCSHMEM_IB_SL``
+        | Sets the service level (SL) for all GDA providers during the INIT to RTR transition.
+      - | ``1``: RoCE (except XSC).
+        | ``0``: InfiniBand and XSC.
+      - | Unsigned decimal integer: ``0`` to ``7`` for RoCE, or ``0`` to ``15`` for InfiniBand.
+        | For XSC, rocSHMEM accepts ``0`` to ``15`` regardless of the reported link layer.
+        | Invalid values trigger a warning and fall back to the default.
+        | This setting is independent of ``ROCSHMEM_GDA_TRAFFIC_CLASS``.
+
     * - | ``ROCSHMEM_GDA_PCIE_RELAXED_ORDERING``
         | Enables PCIe Relaxed Ordering when registering the symmetric heap with the RDMA NICs.
       - ``0``
