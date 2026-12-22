@@ -117,7 +117,8 @@ set(DEFAULT_GPUS
     gfx926;
     gfx928;
     gfx936;
-    gfx938)
+    gfx938;
+    gfx946)
 
 if(${ROCM_MAJOR_VERSION} GREATER 6)
   list(APPEND DEFAULT_GPUS gfx950)
