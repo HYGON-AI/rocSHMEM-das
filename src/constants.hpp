@@ -25,6 +25,8 @@
 #ifndef LIBRARY_SRC_CONSTANTS_HPP_
 #define LIBRARY_SRC_CONSTANTS_HPP_
 
+#include "device_arch.hpp"
+
 /**
  * @file constants.hpp
  *
@@ -57,7 +59,7 @@ inline const unsigned MAX_WG_SIZE{1024};
  *
  * @note Wavefront size on most systems is either 32 or 64.
  */
-#if defined(__gfx92a__) || defined(__gfx926__) || defined(__gfx928__) || defined(__gfx936__) || defined(__gfx938__) || defined(__gfx946__) || defined(__gfx942__) || defined (__gfx950__)
+#if ROCSHMEM_ARCH_HYGON || defined(__gfx942__) || defined(__gfx950__)
 inline const int WF_SIZE{64};
 #else
 inline const int WF_SIZE{32};

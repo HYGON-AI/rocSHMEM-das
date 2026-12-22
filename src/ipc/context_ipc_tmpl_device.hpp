@@ -25,6 +25,7 @@
 #ifndef LIBRARY_SRC_IPC_CONTEXT_TMPL_DEVICE_HPP_
 #define LIBRARY_SRC_IPC_CONTEXT_TMPL_DEVICE_HPP_
 
+#include "device_arch.hpp"
 #include "rocshmem/rocshmem_config.h"  // NOLINT(build/include_subdir)
 #include "rocshmem/rocshmem.hpp"
 #include "context_ipc_device.hpp"
@@ -325,9 +326,9 @@ __device__ void IPCContext::internal_ring_allreduce(
 
         wait_val = seg + 100;
         internal_putmem(&pSync[iter], &wait_val, sizeof(*pSync), send_pe);
-#if defined(__gfx92a__) || defined(__gfx926__) || defined(__gfx928__) || defined(__gfx936__) || defined (__gfx938__) || defined(__gfx946__)
+#if ROCSHMEM_ARCH_HYGON
         __threadfence_system();
-#endif /* __gfx936__ */
+#endif
         wait_until(&pSync[iter], ROCSHMEM_CMP_EQ, wait_val);
       }
       __syncthreads();
@@ -346,9 +347,9 @@ __device__ void IPCContext::internal_ring_allreduce(
         fence();
         wait_val = seg + 100;
         internal_putmem(&pSync[iter], &wait_val, sizeof(*pSync), send_pe);
-#if defined(__gfx92a__) || defined(__gfx926__) || defined(__gfx928__) || defined(__gfx936__) || defined (__gfx938__) || defined(__gfx946__)
+#if ROCSHMEM_ARCH_HYGON
         __threadfence_system();
-#endif /* __gfx936__ */
+#endif
         wait_until(&pSync[iter], ROCSHMEM_CMP_EQ, wait_val);
       }
       __syncthreads();
