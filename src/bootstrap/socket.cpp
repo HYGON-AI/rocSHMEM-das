@@ -357,7 +357,6 @@ Socket::Socket(const SocketAddress* addr, uint64_t magic, enum SocketType type, 
   acceptFd_ = -1;
   connectRetries_ = 0;
   acceptRetries_ = 0;
-  abortFlag_ = abortFlag;
   asyncFlag_ = asyncFlag;
   state_ = SocketStateInitialized;
   magic_ = magic;
@@ -386,6 +385,11 @@ Socket::Socket(const SocketAddress* addr, uint64_t magic, enum SocketType type, 
     memset(&addr_, 0, sizeof(union SocketAddress));
   }
 
+  setAbortFlag(abortFlag);
+}
+
+void Socket::setAbortFlag(volatile uint32_t* abortFlag) {
+  abortFlag_ = abortFlag;
   /* Set socket as non-blocking if async or if we need to be able to abort */
   if ((asyncFlag_ || abortFlag_) && fd_ >= 0) {
     int flags = fcntl(fd_, F_GETFL);
@@ -409,19 +413,12 @@ void Socket::bind() {
   }
 
   if (socketToPort(&addr_)) {
-    // Port is forced by env. Make sure we get the port.
+    // Allow restarts, but never load-balance different bootstrap groups.
     int opt = 1;
-#if defined(SO_REUSEPORT)
-    if (::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR | SO_REUSEPORT, &opt, sizeof(opt)) != 0) {
-      ERROR("::setsockopt(SO_REUSEADDR | SO_REUSEPORT) failed errno %d\n", errno);
-      return;
-    }
-#else
     if (::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) != 0) {
       ERROR("setsockopt(SO_REUSEADDR) failed errno %d\n", errno);
       return;
     }
-#endif
   }
 
   int finTimeout = getTcpFinTimeout();
