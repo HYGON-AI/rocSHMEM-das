@@ -45,6 +45,7 @@ target_sources(
   ${PROJECT_NAME}
   PRIVATE
     shmem_gtest.cpp
+    bootstrap_gtest.cpp
     heap_memory_gtest.cpp
     hipmalloc_gtest.cpp
     bin_gtest.cpp

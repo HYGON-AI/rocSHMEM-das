@@ -85,6 +85,7 @@ class Socket {
          enum SocketType type = SocketTypeUnknown, volatile uint32_t* abortFlag = nullptr, int asyncFlag = 0);
   ~Socket();
 
+  void setAbortFlag(volatile uint32_t* abortFlag);
   void bind();
   void bindAndListen();
   void connect(int64_t timeout = -1);
