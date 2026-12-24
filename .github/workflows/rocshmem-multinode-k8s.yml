@@ -1,0 +1,95 @@
+name: rocSHMEM multi-node (K8s)
+
+# 双机多卡 CI 参考实现：
+#   - runs-on 指向 dispatcher 池 hygon-bw1100-16card（CPU 池，只负责编排）
+#   - 真正干活的是 2 个 worker Pod，每个独占一台整机（申请满 8 卡 + 反亲和）
+#   - 因此 2×8 = 双机 16 卡；不要用"申请 4 卡"的形态，卡是整机暴露的
+on:
+  # 受控运行：默认只能手动触发；PR 侧必须由受信人员给指定标签才会跑
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: rocSHMEM test suite
+        type: choice
+        options: [standard, full]
+        default: standard
+      nodes:
+        description: number of nodes
+        default: "2"
+      cards_per_node:
+        description: cards per node (must equal 8 = whole node)
+        default: "8"
+  pull_request:
+    types: [labeled]
+    paths:
+      - '.github/workflows/rocshmem-multinode-k8s.yml'
+      - 'scripts/ci/run_multi_node_ci_k8s.sh'
+
+# 同一时刻只允许一个双机任务，避免两组 worker 抢同样的整机
+concurrency:
+  group: rocshmem-multinode-k8s
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  multinode:
+    name: multi-node (hygon-bw1100-16card)
+    # 安全闸门：dispatch 可手动跑；PR 必须是同仓库提交、且由受信人员打了
+    # ci-k8s-multinode 标签。入口 pod 持有调度凭据，不能让任意 PR 触发。
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+       github.event.label.name == 'ci-k8s-multinode' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       contains(fromJSON(vars.MULTINODE_TRIGGER_ACTORS || '["lvj-repox"]'), github.actor))
+    runs-on: hygon-bw1100-16card
+    timeout-minutes: 360
+    container:
+      image: 10.16.1.152:5000/hcu/base/dtk:26.10-rockylinux8.6-py3.12
+    env:
+      MN_IMAGE: 10.16.1.152:5000/hcu/base/dtk:26.10-rockylinux8.6-py3.12
+      MN_NODES: ${{ inputs.nodes || '2' }}
+      MN_CARDS_PER_NODE: ${{ inputs.cards_per_node || '8' }}
+      MN_SUITE: ${{ inputs.suite || 'standard' }}
+      MN_RUN_ID: ${{ github.run_id }}
+      ROCSHMEM_CI_GID_INDEX: "3"
+      ROCSHMEM_CI_SETUP_TIMEOUT: "3600"
+    steps:
+      - name: Record trigger context
+        shell: bash
+        run: |
+          echo "event=${{ github.event_name }} actor=${{ github.actor }}"
+          echo "ref=${{ github.ref }} sha=${{ github.sha }}"
+          echo "pr=${{ github.event.pull_request.number }} label=${{ github.event.label.name }}"
+          echo "head_repo=${{ github.event.pull_request.head.repo.full_name }}"
+
+      - name: Checkout the tree under test
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Stage source, CI script and worker entrypoint
+        shell: bash
+        run: |
+          set -euo pipefail
+          R=/ci_public/mn/rocshmem-$MN_RUN_ID
+          rm -rf "$R"; mkdir -p "$R"
+          tar -czf "$R/source.tar" --exclude=.git .
+          # worker 就是仓库里的原生多机脚本：pod 即容器，不走 docker
+          cp scripts/ci/run_multi_node_ci_k8s.sh "$R/worker.sh"
+          cp scripts/ci/mn_dispatch.py "$R/"
+          chmod +x "$R/worker.sh"
+          # 共享目录里残留的 marker 必须清掉，否则 peer 会误判
+          rm -f "$R/done" "$R/fail" "$R/ready-"* || true
+          ls -la "$R"
+
+      - name: Run multi-node CI via dispatcher
+        shell: bash
+        env:
+          MN_CMD: bash /ci_public/mn/rocshmem-${{ github.run_id }}/worker.sh
+          MN_SRC: /ci_public/mn/rocshmem-${{ github.run_id }}/source.tar
+        run: python3 /ci_public/mn/rocshmem-${{ github.run_id }}/mn_dispatch.py
