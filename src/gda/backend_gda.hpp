@@ -27,6 +27,8 @@
 
 #include <dlfcn.h>
 #include <infiniband/verbs.h>
+#include <mutex>
+#include <unordered_map>
 
 #include "backend_bc.hpp"
 #include "containers/free_list_impl.hpp"
@@ -125,6 +127,8 @@ class GDABackend : public Backend {
 
   /* GDA_IONIC & GDA_MLX5 START */
   struct ibv_pd *pd_parent = nullptr;
+  std::mutex mlx5_uar_map_mu_;
+  std::unordered_map<uintptr_t, QueuePair::Mlx5UarState*> mlx5_uar_state_map_;
   /* GDA_IONIC & GDA_MLX5 END */
 
 #if defined(GDA_XSC)

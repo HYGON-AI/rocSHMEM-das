@@ -244,6 +244,9 @@ class QueuePair {
   mlx5_post_wqe_rma(int32_t size, uintptr_t laddr,
       uintptr_t raddr, uint8_t opcode, int flag = 0);
 
+  __device__ __forceinline__ void mlx5_check_cqe_error(
+      const volatile mlx5_cqe64 *cqe, uint8_t opcode, uint64_t cq_index);
+
   __device__ void
   mlx5_quiet();
 
@@ -541,6 +544,12 @@ class QueuePair {
 
   char dev_name[24];
   uint32_t qp_num{0};
+  uint32_t mlx5_bf_bufsize{0};
+  struct Mlx5UarState {
+    uint32_t lock;
+    uint32_t bf_offset;
+  };
+  Mlx5UarState* mlx5_uar_state{nullptr};
   uint32_t rkey{0};
   uint32_t lkey{0};
   uint32_t rkey_hdp{0};
