@@ -114,6 +114,10 @@ __device__ void QueuePair::mlx5_quiet_dp_single_lane() {
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
 
     __hip_atomic_store(&quiet_completed, new_completed, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    if (ctx_quiet_inflight != nullptr) {
+      __hip_atomic_fetch_add(ctx_quiet_inflight, static_cast<uint64_t>(0) - static_cast<uint64_t>(processed),
+        __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
   }
 }
 

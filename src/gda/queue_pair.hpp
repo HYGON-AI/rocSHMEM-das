@@ -57,10 +57,12 @@
 namespace rocshmem {
 
 class GDABackend;
+class GDAContext;
 
 class QueuePair {
  public:
   friend GDABackend;
+  friend GDAContext;
 
   /**
    * @brief Constructor.
@@ -402,6 +404,13 @@ class QueuePair {
   uint64_t quiet_posted{0};
   uint64_t quiet_active{0};
   uint64_t quiet_completed{0};
+  uint64_t *ctx_quiet_inflight{nullptr};
+
+  __device__ __forceinline__ bool has_pending_quiet() const {
+    uint64_t posted = __hip_atomic_load(const_cast<uint64_t*>(&quiet_posted), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    uint64_t completed = __hip_atomic_load(const_cast<uint64_t*>(&quiet_completed), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    return posted != completed;
+  }
 
   /*
    * struct mlx5dv_cq {
@@ -454,7 +463,7 @@ class QueuePair {
   uint64_t sq_wqe_writed{0}; // 记录已经 写入 SQ 队列的 wqe 数
 
   static constexpr size_t OUTSTANDING_TABLE_SIZE = 65536;
-  uint64_t outstanding_wqes[OUTSTANDING_TABLE_SIZE]{0};
+  uint64_t *outstanding_wqes{nullptr};
 
   /* GDAProvider::MLX5 END */
 #if defined(GDA_SHCA)
