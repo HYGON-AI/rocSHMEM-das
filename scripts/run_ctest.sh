@@ -161,7 +161,7 @@ $IB_GID_PARAMS \
 $EXTRA_MPI_ARGS"
 
 # Per-backend MPI params
-MPI_PARAMS_IPC="$COMMON_MPI -x ROCSHMEM_BACKEND=ipc"
+MPI_PARAMS_IPC="$COMMON_MPI -x ROCSHMEM_BACKEND=ipc --mca pml ob1 --mca btl self,sm"
 MPI_PARAMS_GDA="$COMMON_MPI -x ROCSHMEM_BACKEND=gda $HOST_PARAM $TOPO_PARAM"
 MPI_PARAMS_RO="$COMMON_MPI -mca pml ucx -mca osc ucx -x ROCSHMEM_BACKEND=ro $HOST_PARAM"
 
@@ -170,10 +170,10 @@ parse_label() {
     CTEST_LABEL="$1"
     case "$1" in
         quick|smoke|standard)
-            BACKENDS="ipc gda";     EXTRA_ARGS=(-R '_uuid$') ;;
+            BACKENDS="ipc gda"; EXTRA_ARGS=(-R '_uuid$') ;;
         pr|comprehensive|nightly|full)
             # RO backend is not currently supported in the test matrix
-            BACKENDS="ipc gda"; EXTRA_ARGS=() ;;
+            BACKENDS="ipc gda"; EXTRA_ARGS=(-R '_uuid$') ;;
         *)
             echo "Error: Unknown label '$1'" >&2; usage ;;
     esac
