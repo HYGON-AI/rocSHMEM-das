@@ -174,7 +174,7 @@ static const std::string getBusId(int deviceId) {
 }
 
 SdmaQueue::SdmaQueue([[maybe_unused]] int localDeviceId, int remoteDeviceId,
-                     const hsa_agent_t& localAgent, uint32_t engineId)
+                     const hsa_agent_t& localAgent, HSA_QUEUE_TYPE queueType, uint32_t engineId)
     : remoteDeviceId_(remoteDeviceId) {
   int originalDeviceId;
 
@@ -473,7 +473,7 @@ SdmaQueue* AnvilLib::createSdmaQueue(int srcDeviceId, int dstDeviceId, HSA_QUEUE
                                      uint32_t engineId, int* channelIdx) {
   auto& vec = sdma_channels_[dstDeviceId];
   vec.emplace_back(std::make_unique<SdmaQueue>(srcDeviceId, dstDeviceId,
-                                               getHipGpuAgent(srcDeviceId), engineId));
+                                               getHipGpuAgent(srcDeviceId), queueType, engineId));
   if (channelIdx != nullptr) {
     *channelIdx = static_cast<int>(vec.size() - 1);
   }
