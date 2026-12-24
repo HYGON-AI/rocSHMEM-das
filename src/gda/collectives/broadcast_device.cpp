@@ -1471,7 +1471,7 @@ enum class PxnBroadcastAlgorithm { Unavailable, Legacy, Local, Aligned, Mapped }
 // root input and receive the NIC notice. All remaining slots are tile epochs.
 constexpr int kPxnBroadcastControlSlots = 2;
 
-__device__ __forceinline__ int pxn_bcast_lanes(size_t bytes, int width, bool certified = false) {
+__device__ __forceinline__ int bcast_lanes_pxn(size_t bytes, int width, bool certified = false) {
   constexpr size_t grain = 32 * 1024;
   // If every owner is already certified, use all links once each can carry
   // a quarter grain. Never increase lane requirements for a general NIC map.
@@ -1482,7 +1482,7 @@ __device__ __forceinline__ int pxn_bcast_lanes(size_t bytes, int width, bool cer
 // WG, certified equal-name slots only. BuildWorldNicLayout assigns dense IDs
 // and every domain has every ID. Reserve the root NIC, rotate other NICs
 // equally, then rotate their PEs once per NIC cycle, irrespective of fan-in.
-__device__ __noinline__ bool pxn_bcast_aligned_subset(int root, int width, int lanes, uint64_t operation,
+__device__ __noinline__ bool bcast_aligned_subset_pxn(int root, int width, int lanes, uint64_t operation,
                                                       int *owners) {
   const int groups = constmem.world_proxy_nic_name_count - 1;
   const int reserved = constmem.world_proxy_pe_nic_name_ids[root];
@@ -1510,13 +1510,13 @@ __device__ __noinline__ bool pxn_bcast_aligned_subset(int root, int width, int l
 // Leader only. Reserve AUTO's legal root -> first-member pairs in lane zero.
 // All other lanes rotate through compatible NIC groups, then unused members.
 // Reject the entire plan if a common source cannot serve every destination.
-__device__ __noinline__ bool pxn_bcast_map(const GDATeam *team, int root, size_t bytes, int *owners) {
+__device__ __noinline__ bool bcast_map_pxn(const GDATeam *team, int root, size_t bytes, int *owners) {
   const auto view = proxy::GetProxyTeamView(team, 0, 1, team->num_pes);
   const int domains = view.ipc_domain_count;
   if (domains < 2 || team->num_pes % domains != 0) return false;
   const int width = team->num_pes / domains;
   if (width <= 1 || team->num_pes > ROCSHMEM_PROXY_PLAN_CAPACITY) return false;
-  const int lanes = pxn_bcast_lanes(bytes, width);
+  const int lanes = bcast_lanes_pxn(bytes, width);
   const int root_domain = root / width;
   const auto *nic = constmem.world_proxy_pe_nic_name_ids;
   bool prefer_root = false;
@@ -1552,7 +1552,7 @@ __device__ __noinline__ bool pxn_bcast_map(const GDATeam *team, int root, size_t
 
 // WG uniform; make the protocol decision before any PE publishes an epoch.
 // Provider, local QP count and wave geometry never select a different protocol.
-__device__ __forceinline__ PxnBroadcastAlgorithm pxn_bcast_select(
+__device__ __forceinline__ PxnBroadcastAlgorithm bcast_select_pxn(
     const GDATeam *team, proxy::ProxyCollectiveLayout layout, int root, int bytes, int *owners) {
   using Kind = PxnBroadcastAlgorithm;
   using Layout = proxy::ProxyCollectiveLayout;
@@ -1569,17 +1569,17 @@ __device__ __forceinline__ PxnBroadcastAlgorithm pxn_bcast_select(
   // Only a domain-first root has a certified direct pair to every first
   // member. Other roots must consult the NIC map, even on aligned WORLD.
   if (layout == Layout::WorldAlignedData && root % width == 0) {
-    const int lanes = pxn_bcast_lanes(bytes, width, true);
+    const int lanes = bcast_lanes_pxn(bytes, width, true);
     if (lanes == 1 || lanes == width) return Kind::Aligned;
     if (team->num_pes > ROCSHMEM_PROXY_PLAN_CAPACITY) return fallback;
     // Shared planes and repeated use of a NIC need the general group planner.
     if (!constmem.proxy_network_planes_enabled && lanes <= constmem.world_proxy_nic_name_count &&
-        pxn_bcast_aligned_subset(root, width, lanes, team->proxy_data_route_sequence + team->pool_index_, owners)) {
+        bcast_aligned_subset_pxn(root, width, lanes, team->proxy_data_route_sequence + team->pool_index_, owners)) {
       return Kind::Mapped;
     }
   }
   __shared__ bool valid;
-  if (is_thread_zero_in_block()) valid = pxn_bcast_map(team, root, bytes, owners);
+  if (is_thread_zero_in_block()) valid = bcast_map_pxn(team, root, bytes, owners);
   __syncthreads();
   return valid ? Kind::Mapped : fallback;
 }
@@ -1595,7 +1595,7 @@ struct PxnBroadcastPlan {
 
   __device__ PxnBroadcastPlan(int root, size_t count, uint64_t op, const int *table)
       : width(constmem.ipc_shm_size), first(constmem.ipc_first_pe), root_first(root / width * width),
-        root_slot(root - root_first), lanes(pxn_bcast_lanes(count, width, !Mapped)),
+        root_slot(root - root_first), lanes(bcast_lanes_pxn(count, width, !Mapped)),
         rotation(Mapped || lanes == 1 ? 0 : static_cast<int>(op % (width - 1))),
         bytes(count), owners(table) {
     constexpr size_t tile_bytes = 256 * 1024;
@@ -1720,7 +1720,7 @@ struct PxnBroadcastTransport {
 // Source-domain WG. The entry fence and join already cover the root input.
 // Publish it directly so IPC and GET can overlap the root's output copy.
 template <bool Mapped, typename Transport>
-__device__ __forceinline__ void pxn_bcast_stage_wg(const PxnBroadcastPlan<Mapped> &p, const PxnBroadcastState &s,
+__device__ __forceinline__ void bcast_stage_wg_pxn(const PxnBroadcastPlan<Mapped> &p, const PxnBroadcastState &s,
                                                  const Transport &io, int lane, int tid) {
   const bool root = constmem.my_pe == s.root;
   if (root && tid == 0 && (p.lanes > 1 || lane < 0)) s.publish(s.input);
@@ -1748,7 +1748,7 @@ __device__ __forceinline__ void pxn_bcast_stage_wg(const PxnBroadcastPlan<Mapped
 // Complete consumer waves or the entire WG. The producer never overwrites
 // its own lane. Root already has every segment from its original input.
 template <bool Mapped, typename Transport>
-__device__ __forceinline__ void pxn_bcast_distribute_wg(const PxnBroadcastPlan<Mapped> &p, const PxnBroadcastState &s,
+__device__ __forceinline__ void bcast_distribute_wg_pxn(const PxnBroadcastPlan<Mapped> &p, const PxnBroadcastState &s,
                                                       const PxnBroadcastThreads &w, const Transport &io, int mine) {
   // A single-lane producer has nothing to consume. Only a short WG with
   // both roles has to join its producer before entering the consumer loop.
@@ -1784,7 +1784,7 @@ __device__ __forceinline__ void pxn_bcast_distribute_wg(const PxnBroadcastPlan<M
 }
 
 template <bool Mapped, typename LocalPtr>
-__device__ __noinline__ void pxn_bcast_pipeline(GDATeam *team, char *dst, const char *src, size_t bytes,
+__device__ __noinline__ void bcast_pipeline_pxn(GDATeam *team, char *dst, const char *src, size_t bytes,
                                                int root, long epoch, QueuePair *qps, int rows,
                                                ActiveWFInfo &wf, LocalPtr local_ptr, const int *owners) {
   const PxnBroadcastPlan<Mapped> p(root, bytes, team->proxy_data_route_sequence + team->pool_index_, owners);
@@ -1798,11 +1798,11 @@ __device__ __noinline__ void pxn_bcast_pipeline(GDATeam *team, char *dst, const 
   __threadfence_system();
   __syncthreads();
   if (p.first == p.root_first) {
-    pxn_bcast_stage_wg(p, s, io, mine, w.tid);
+    bcast_stage_wg_pxn(p, s, io, mine, w.tid);
   } else if (mine >= 0 && w.tid == 0) {
     io.pull(p, s, mine);
   }
-  pxn_bcast_distribute_wg(p, s, w, io, mine);
+  bcast_distribute_wg_pxn(p, s, w, io, mine);
   if (p.width == constmem.num_pes) {
     // internal_sync_wg joins the WG but its direct path has no entry fence.
     __threadfence_system();
@@ -1830,7 +1830,7 @@ __device__ void GDAContext::broadcastmem_wg_das(rocshmem_team_t team, void *dst,
         const auto layout = proxy::SelectProxyCollectiveLayout(team_obj, info->pe_start, info->stride, team_obj->num_pes);
         using Kind = PxnBroadcastAlgorithm;
         __shared__ int owners[ROCSHMEM_PROXY_PLAN_CAPACITY];
-        const Kind kind = pxn_bcast_select(team_obj, layout, root, nelems, owners);
+        const Kind kind = bcast_select_pxn(team_obj, layout, root, nelems, owners);
         if (kind == Kind::Unavailable) return false;
         // Even the IPC-only completion barrier can drain the default QP row.
         if (!qps || num_qps_per_pe == 0) {
@@ -1844,9 +1844,9 @@ __device__ void GDAContext::broadcastmem_wg_das(rocshmem_team_t team, void *dst,
           auto *out = static_cast<char *>(dst);
           const auto *in = static_cast<const char *>(src);
           if (kind == Kind::Mapped) {
-            pxn_bcast_pipeline<true>(team_obj, out, in, nelems, root, epoch, qps, num_qps_per_pe, wf_info, local, owners);
+            bcast_pipeline_pxn<true>(team_obj, out, in, nelems, root, epoch, qps, num_qps_per_pe, wf_info, local, owners);
           } else {
-            pxn_bcast_pipeline<false>(team_obj, out, in, nelems, root, epoch, qps, num_qps_per_pe, wf_info, local, nullptr);
+            bcast_pipeline_pxn<false>(team_obj, out, in, nelems, root, epoch, qps, num_qps_per_pe, wf_info, local, nullptr);
           }
           // No owner may reuse its output or epoch until all consumers finish.
           if (kind == Kind::Local) {
