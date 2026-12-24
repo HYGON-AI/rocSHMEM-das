@@ -112,22 +112,36 @@ private:
    return xdp_size > 0;
  }
 
- static unsigned int get_malloc_flags() {
-#if defined(HIP_VERSION_PATCH) && (HIP_VERSION_PATCH >= 25521)
-   if (is_xdp_enabled()) {
-     return hipDeviceMallocUncachedXdp;
-   } else {
-     return hipDeviceMallocFinegrained;
-   }
+ static unsigned int get_fallback_flags() {
+#if defined HIP_SUPPORTS_MALLOC_UNCACHED
+   return hipDeviceMallocUncached;
 #else
    return hipDeviceMallocFinegrained;
 #endif
  }
 
+ static unsigned int get_malloc_flags() {
+#if defined(HIP_VERSION_PATCH) && (HIP_VERSION_PATCH >= 25521)
+   if (is_xdp_enabled()) {
+     return hipDeviceMallocUncachedXdp;
+   } else {
+     return get_fallback_flags();
+   }
+#else
+   return get_fallback_flags();
+#endif
+ }
+
  // 静态函数替代 lambda
  static hipError_t malloc_with_flags(void** ptr, size_t size, unsigned int /*flags*/) {
-   // 这里的 flags 参数被忽略，因为我们使用静态标志
-   return hipExtMallocWithFlags(ptr, size, get_malloc_flags());
+   unsigned int flags = get_malloc_flags();
+   hipError_t err = hipExtMallocWithFlags(ptr, size, flags);
+#if defined(HIP_VERSION_PATCH) && (HIP_VERSION_PATCH >= 25521)
+   if (err != hipSuccess && flags == hipDeviceMallocUncachedXdp) {
+     err = hipExtMallocWithFlags(ptr, size, get_fallback_flags());
+   }
+#endif
+   return err;
  }
 };
 
@@ -141,36 +155,56 @@ public:
       ) {
   }
 private:
+  static unsigned int get_fallback_flags() {
+#if defined HIP_SUPPORTS_MALLOC_UNCACHED
+    return hipDeviceMallocUncached;
+#else
+    return hipDeviceMallocFinegrained;
+#endif
+  }
+
   static bool is_hdp_disabled() {
-    char* disable_hdp = getenv("ROCSHMEM_GDR_DISABLE_HDP"); // Both Symmetric Heap can use XDP when disable.
-    if (disable_hdp != NULL) {
-      char disable_value[16];
-      strncpy(disable_value, disable_hdp, sizeof(disable_value) - 1);
-      disable_value[sizeof(disable_value) - 1] = '\0';
-      for (char* p = disable_value; *p; ++p) {
+    // Respect ROCSHMEM_GDR_DISABLE_XDP=1 first.
+    char* disable_xdp = getenv("ROCSHMEM_GDR_DISABLE_XDP");
+    if (disable_xdp != NULL) {
+      char val[16];
+      strncpy(val, disable_xdp, sizeof(val) - 1);
+      val[sizeof(val) - 1] = '\0';
+      for (char* p = val; *p; ++p) {
         *p = tolower(*p);
       }
-
-      if (strcmp(disable_value, "1") == 0 ||
-          strcmp(disable_value, "true") == 0 ||
-          strcmp(disable_value, "on") == 0 ||
-          strcmp(disable_value, "yes") == 0) {
-        FILE* fp = fopen("/sys/module/hycu/parameters/xdp_size", "r");
-        if (!fp) {
-          return false;
-        }
-
-        unsigned long xdp_size;
-        int result = fscanf(fp, "%lu", &xdp_size);
-        fclose(fp);
-
-        if (result != 1) {
-          return false;
-        }
-        return xdp_size > 0;
+      if (strcmp(val, "1") == 0 || strcmp(val, "true") == 0 ||
+          strcmp(val, "on") == 0 || strcmp(val, "yes") == 0) {
+        return false;
       }
     }
-    return false;
+
+    // Allow explicit opt-out via ROCSHMEM_GDR_DISABLE_HDP=0/false/off/no.
+    char* disable_hdp = getenv("ROCSHMEM_GDR_DISABLE_HDP");
+    if (disable_hdp != NULL) {
+      char val[16];
+      strncpy(val, disable_hdp, sizeof(val) - 1);
+      val[sizeof(val) - 1] = '\0';
+      for (char* p = val; *p; ++p) {
+        *p = tolower(*p);
+      }
+      if (strcmp(val, "0") == 0 || strcmp(val, "false") == 0 ||
+          strcmp(val, "off") == 0 || strcmp(val, "no") == 0) {
+        return false;
+      }
+    }
+
+    // Default to XDP for the HDP send heap when hardware XDP is available,
+    // avoiding HDP read-cache staleness on Mellanox PeerDirect RDMA reads.
+    FILE* fp = fopen("/sys/module/hycu/parameters/xdp_size", "r");
+    if (!fp) {
+      return false;
+    }
+
+    unsigned long xdp_size = 0;
+    int result = fscanf(fp, "%lu", &xdp_size);
+    fclose(fp);
+    return (result == 1) && (xdp_size > 0);
   }
 
   static unsigned int get_hdp_malloc_flags() {
@@ -178,15 +212,22 @@ private:
     if (is_hdp_disabled()) {
       return hipDeviceMallocUncachedXdp;
     } else {
-      return hipDeviceMallocFinegrained;
+      return get_fallback_flags();
     }
 #else
-   return hipDeviceMallocFinegrained;
+    return get_fallback_flags();
 #endif
   }
 
   static hipError_t hdp_malloc_with_flags(void** ptr, size_t size, unsigned int ) {
-    return hipExtMallocWithFlags(ptr, size, get_hdp_malloc_flags());
+    unsigned int flags = get_hdp_malloc_flags();
+    hipError_t err = hipExtMallocWithFlags(ptr, size, flags);
+#if defined(HIP_VERSION_PATCH) && (HIP_VERSION_PATCH >= 25521)
+    if (err != hipSuccess && flags == hipDeviceMallocUncachedXdp) {
+      err = hipExtMallocWithFlags(ptr, size, get_fallback_flags());
+    }
+#endif
+    return err;
   }
 };
 
