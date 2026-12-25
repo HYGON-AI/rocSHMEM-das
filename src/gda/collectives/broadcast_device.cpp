@@ -1463,33 +1463,408 @@ __device__ bool GDAContext::internal_broadcastmem_wg_proxy_nopxn(void *dst, cons
   return true;
 }
 
+namespace {
+
+enum class PxnBroadcastAlgorithm { Unavailable, Legacy, Local, Aligned, Mapped };
+
+// Prefix [0,num_pes) belongs to the final barrier. Two more slots publish
+// root input and receive the NIC notice. All remaining slots are tile epochs.
+constexpr int kPxnBroadcastControlSlots = 2;
+
+__device__ __forceinline__ int bcast_lanes_pxn(size_t bytes, int width, bool certified = false) {
+  constexpr size_t grain = 32 * 1024;
+  // If every owner is already certified, use all links once each can carry
+  // a quarter grain. Never increase lane requirements for a general NIC map.
+  if (certified && bytes > grain && bytes >= static_cast<size_t>(width) * (grain / 4)) return width;
+  return min(width, static_cast<int>(1 + (bytes - 1) / grain));
+}
+
+// WG, certified equal-name slots only. BuildWorldNicLayout assigns dense IDs
+// and every domain has every ID. Reserve the root NIC, rotate other NICs
+// equally, then rotate their PEs once per NIC cycle, irrespective of fan-in.
+__device__ __noinline__ bool bcast_aligned_subset_pxn(int root, int width, int lanes, uint64_t operation,
+                                                      int *owners) {
+  const int groups = constmem.world_proxy_nic_name_count - 1;
+  const int reserved = constmem.world_proxy_pe_nic_name_ids[root];
+  bool failed = false;
+  for (int lane = get_flat_block_id(); lane < lanes; lane += get_flat_block_size()) {
+    int slot = 0;
+    if (lane != 0) {
+      const int index = static_cast<int>(operation % groups) + lane - 1;
+      const int group = index < groups ? index : index - groups;
+      const int nic = group < reserved ? group : group + 1;
+      const uint64_t round = operation / groups + (index >= groups);
+      const int count = proxy::CountProxyDataEndpoints(nullptr, root, root + width, nic, -1);
+      const int pe = count ? proxy::SelectProxyDataEndpoint(nullptr, root, root + width, nic, -1, round % count) : -1;
+      if (pe <= root || pe >= root + width) {
+        failed = true;
+        continue;
+      }
+      slot = pe - root;
+    }
+    for (int d = 0; d < constmem.world_proxy_ipc_domain_count; ++d) owners[d * lanes + lane] = d * width + slot;
+  }
+  return !__syncthreads_or(failed);
+}
+
+// Leader only. Reserve AUTO's legal root -> first-member pairs in lane zero.
+// All other lanes rotate through compatible NIC groups, then unused members.
+// Reject the entire plan if a common source cannot serve every destination.
+__device__ __noinline__ bool bcast_map_pxn(const GDATeam *team, int root, size_t bytes, int *owners) {
+  const auto view = proxy::GetProxyTeamView(team, 0, 1, team->num_pes);
+  const int domains = view.ipc_domain_count;
+  if (domains < 2 || team->num_pes % domains != 0) return false;
+  const int width = team->num_pes / domains;
+  if (width <= 1 || team->num_pes > ROCSHMEM_PROXY_PLAN_CAPACITY) return false;
+  const int lanes = bcast_lanes_pxn(bytes, width);
+  const int root_domain = root / width;
+  const auto *nic = constmem.world_proxy_pe_nic_name_ids;
+  bool prefer_root = false;
+  for (int d = 0; d < domains; ++d) {
+    if (view.domain_first(d) != d * width) return false;
+    if (d != root_domain && proxy::AreProxyNicsCompatible(nic[root], nic[view.domain_first(d)])) {
+      prefer_root = true;
+    }
+  }
+
+  const uint64_t operation = team->proxy_data_route_sequence + team->pool_index_;
+  // No direct preference: use the shared planner including its cached fast path.
+  if (!prefer_root) {
+    return proxy::BuildProxyDomainLanes(view, operation, lanes, lanes, owners) == lanes;
+  }
+  for (int lane = 0; lane < lanes; ++lane) {
+    const auto group = lane == 0 ? proxy::ProxyNicGroupSelection{nic[root], operation}
+                                 : proxy::SelectCommonProxyNicGroup(view, operation + lane, owners, lanes, lane);
+    if (group.nic < 0) return false;
+    for (int d = 0; d < domains; ++d) {
+      const int first = view.domain_first(d);
+      int *used = owners + d * lanes;
+      const int preferred = d == root_domain ? root : first;
+      const int pe = lane == 0 && proxy::AreProxyNicsCompatible(group.nic, nic[preferred])
+                         ? preferred
+                         : proxy::SelectProxyEndpointInGroup(team, first, first + width, group, used, lane);
+      if (pe < first || pe >= first + width) return false;
+      used[lane] = pe;
+    }
+  }
+  return true;
+}
+
+// WG uniform; make the protocol decision before any PE publishes an epoch.
+// Provider, local QP count and wave geometry never select a different protocol.
+__device__ __forceinline__ PxnBroadcastAlgorithm bcast_select_pxn(
+    const GDATeam *team, proxy::ProxyCollectiveLayout layout, int root, int bytes, int *owners) {
+  using Kind = PxnBroadcastAlgorithm;
+  using Layout = proxy::ProxyCollectiveLayout;
+  const auto fallback = layout == Layout::None ? Kind::Unavailable : Kind::Legacy;
+  const auto *info = team->tinfo_wrt_world;
+  if (bytes <= 0 || !proxy::IsWorldMembership(info->pe_start, info->stride, team->num_pes) ||
+      static_cast<size_t>(constmem.num_pes) + kPxnBroadcastControlSlots >= ROCSHMEM_BCAST_SYNC_SIZE) {
+    return fallback;
+  }
+  const int width = constmem.ipc_shm_size;
+  if (width == constmem.num_pes && width > 1 && constmem.ipc_stride == 1) return Kind::Local;
+  if ((layout != Layout::WorldAlignedData && layout != Layout::WorldSyncOnly) ||
+      constmem.proxy_route_round_robin || !constmem.world_proxy_nic_layout_available) return fallback;
+  // Only a domain-first root has a certified direct pair to every first
+  // member. Other roots must consult the NIC map, even on aligned WORLD.
+  if (layout == Layout::WorldAlignedData && root % width == 0) {
+    const int lanes = bcast_lanes_pxn(bytes, width, true);
+    if (lanes == 1 || lanes == width) return Kind::Aligned;
+    if (team->num_pes > ROCSHMEM_PROXY_PLAN_CAPACITY) return fallback;
+    // Shared planes and repeated use of a NIC need the general group planner.
+    if (!constmem.proxy_network_planes_enabled && lanes <= constmem.world_proxy_nic_name_count &&
+        bcast_aligned_subset_pxn(root, width, lanes, team->proxy_data_route_sequence + team->pool_index_, owners)) {
+      return Kind::Mapped;
+    }
+  }
+  __shared__ bool valid;
+  if (is_thread_zero_in_block()) valid = bcast_map_pxn(team, root, bytes, owners);
+  __syncthreads();
+  return valid ? Kind::Mapped : fallback;
+}
+
+// All addresses in the executor come from this plan. Mapped owners are
+// world PE numbers in domain-major order; the arithmetic plan needs no table.
+template <bool Mapped>
+struct PxnBroadcastPlan {
+  struct Range { size_t begin, length; };
+  int width, first, root_first, root_slot, lanes, rotation;
+  size_t bytes, segment, tile;
+  const int *owners;
+
+  __device__ PxnBroadcastPlan(int root, size_t count, uint64_t op, const int *table)
+      : width(constmem.ipc_shm_size), first(constmem.ipc_first_pe), root_first(root / width * width),
+        root_slot(root - root_first), lanes(bcast_lanes_pxn(count, width, !Mapped)),
+        rotation(Mapped || lanes == 1 ? 0 : static_cast<int>(op % (width - 1))),
+        bytes(count), owners(table) {
+    constexpr size_t tile_bytes = 256 * 1024;
+    if (lanes == 1) {
+      // A single lane covers at most one 32 KiB grain, including its tail.
+      segment = bytes;
+      tile = tile_bytes;
+      return;
+    }
+    segment = ((1 + (bytes - 1) / lanes) + 15) & ~size_t{15};
+    const size_t capacity = ROCSHMEM_BCAST_SYNC_SIZE - constmem.num_pes - kPxnBroadcastControlSlots;
+    tile = max(tile_bytes, ((1 + (segment - 1) / capacity) + 15) & ~size_t{15});
+  }
+
+  // All cyclic indices below are in [0, 2 * period), so one wrap suffices.
+  __device__ static int wrap(int index, int period) {
+    return index < period ? index : index - period;
+  }
+  __device__ Range range(int lane) const {
+    const size_t begin = lane * segment;
+    return {begin, begin < bytes ? min(segment, bytes - begin) : 0};
+  }
+  __device__ int owner(int domain_first, int lane) const {
+    if constexpr (Mapped) return owners[domain_first / width * lanes + lane];
+    if (lane == 0) return domain_first + root_slot;
+    const int offset = 1 + wrap(rotation + lane - 1, width - 1);
+    return domain_first + wrap(root_slot + offset, width);
+  }
+  // Called only by a selected owner. Certified pairs preserve its slot.
+  __device__ int counterpart(int domain_first, int lane) const {
+    if constexpr (Mapped) return owner(domain_first, lane);
+    return domain_first + (constmem.my_pe - first);
+  }
+  __device__ int local_lane() const {
+    if constexpr (Mapped) {
+      for (int i = 0; i < lanes; ++i) if (owner(first, i) == constmem.my_pe) return i;
+      return -1;
+    }
+    const int distance = wrap(constmem.my_pe - first + width - root_slot, width);
+    const int lane = distance == 0 ? 0 : 1 + wrap(distance - 1 + width - 1 - rotation, width - 1);
+    return lane < lanes ? lane : -1;
+  }
+};
+
+struct PxnBroadcastState {
+  char *dst;
+  const char *src;
+  int root;
+  long epoch;
+  long *input, *inbox, *ready;
+
+  // Only the root's symmetric input is already complete at entry. All other
+  // owners expose the segment staged (or pulled) into their output.
+  __device__ const char *payload(int owner) const { return owner == root ? src : dst; }
+
+  __device__ void publish(long *flag) const {
+    __hip_atomic_store(flag, epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+  }
+  __device__ void wait(long *flag, [[maybe_unused]] int peer, [[maybe_unused]] int part) const {
+    LOGD_TRACE("PXN broadcast wait epoch=%ld peer=%d slot=%d", epoch, peer, part);
+    while (__hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != epoch) {}
+  }
+};
+
+struct PxnBroadcastThreads {
+  int tid, wave, full;
+  bool parallel;
+  __device__ explicit PxnBroadcastThreads(int lanes)
+      : tid(get_flat_block_id()), wave(tid / WF_SIZE), full(get_flat_block_size() / WF_SIZE),
+        parallel(warpSize == WF_SIZE && full >= 2 && lanes > 1) {}
+};
+
+template <typename LocalPtr>
+struct PxnBroadcastTransport {
+  QueuePair *qps;
+  ActiveWFInfo &wf;
+  int rows, row;
+  LocalPtr local;
+
+  __device__ QueuePair &qp(int peer, int offset = 0) const {
+    const int index = offset == 0 ? row : (row + offset) % rows;
+    return qps[index * constmem.num_pes + peer];
+  }
+
+  // Source leader only. Drain exactly the QPs used by the notifications.
+  template <bool Drain, bool Mapped>
+  __device__ void notify(const PxnBroadcastPlan<Mapped> &p, const PxnBroadcastState &s, int lane) const {
+    for (int first = 0; first < constmem.num_pes; first += p.width) {
+      if (first == p.root_first) continue;
+      auto &queue = qp(p.counterpart(first, lane));
+      if constexpr (Drain) queue.quiet(wf);
+      else queue.put_nbi(s.inbox, s.ready, sizeof(long), wf);
+    }
+  }
+
+  // Receiver leader only. Each tile uses a distinct in-flight row, refilled
+  // only after completion. All providers publish the same sequence of epochs.
+  template <bool Mapped>
+  __device__ void pull(const PxnBroadcastPlan<Mapped> &p, const PxnBroadcastState &s, int lane) const {
+    const int peer = p.counterpart(p.root_first, lane);
+    s.wait(s.inbox, peer, -1);
+    const auto r = p.range(lane);
+    const size_t window = constmem.gda_provider == GDAProvider::SHCA ? min(rows, 2) : 1;
+    const size_t tiles = (r.length + p.tile - 1) / p.tile;
+    char *out = s.dst + r.begin;
+    const char *in = s.payload(peer) + r.begin;
+    for (size_t i = 0; i < min(tiles, window); ++i) {
+      const size_t off = i * p.tile;
+      qp(peer, i).get_nbi(out + off, in + off, min(p.tile, r.length - off), wf);
+    }
+    for (size_t i = 0; i < tiles; ++i) {
+      auto &queue = qp(peer, i % window);
+      queue.quiet(wf);
+      __threadfence_system();
+      s.publish(s.ready + i);
+      const size_t next = (i + window) * p.tile;
+      if (next < r.length) queue.get_nbi(out + next, in + next, min(p.tile, r.length - next), wf);
+    }
+  }
+};
+
+// Source-domain WG. The entry fence and join already cover the root input.
+// Publish it directly so IPC and GET can overlap the root's output copy.
+template <bool Mapped, typename Transport>
+__device__ __forceinline__ void bcast_stage_wg_pxn(const PxnBroadcastPlan<Mapped> &p, const PxnBroadcastState &s,
+                                                 const Transport &io, int lane, int tid) {
+  const bool root = constmem.my_pe == s.root;
+  if (root && tid == 0 && (p.lanes > 1 || lane < 0)) s.publish(s.input);
+  if (!root && lane >= 0) {
+    const auto r = p.range(lane);
+    if (tid == 0) s.wait(reinterpret_cast<long *>(io.local(s.input, p.root_slot)), s.root, -2);
+    __syncthreads();
+    memcpy_wg<MemcpyKind::Get>(s.dst + r.begin, io.local(s.src + r.begin, p.root_slot), r.length);
+    __threadfence_system();
+    __syncthreads();
+  }
+  if (lane >= 0 && tid == 0) {
+    s.publish(s.ready);
+    // Only a NIC notification also reads ready as a DMA source. IPC
+    // consumers acquire the release above directly, after the writer join.
+    if (p.width != constmem.num_pes) {
+      __threadfence_system();
+      io.template notify<false>(p, s, lane);
+    }
+  }
+  // An unselected root also needs its complete output. Exact in-place is a no-op.
+  if (root) broadcast_proxy_copy_root_wg(s.dst, s.src, p.bytes);
+}
+
+// Complete consumer waves or the entire WG. The producer never overwrites
+// its own lane. Root already has every segment from its original input.
+template <bool Mapped, typename Transport>
+__device__ __forceinline__ void bcast_distribute_wg_pxn(const PxnBroadcastPlan<Mapped> &p, const PxnBroadcastState &s,
+                                                      const PxnBroadcastThreads &w, const Transport &io, int mine) {
+  // A single-lane producer has nothing to consume. Only a short WG with
+  // both roles has to join its producer before entering the consumer loop.
+  if (constmem.my_pe == s.root || (p.lanes == 1 && mine >= 0)) return;
+  if (!w.parallel && mine >= 0) __syncthreads();
+  if (w.parallel && (w.wave == 0 || w.wave >= w.full)) return;
+  const int consumers = w.parallel ? w.full - 1 : 1;
+  const size_t step = p.first == p.root_first ? p.segment : p.tile;
+  for (int i = w.parallel ? w.wave - 1 : 0; i < p.lanes - static_cast<int>(mine >= 0); i += consumers) {
+    const int lane = p.wrap(mine + 1 + i, p.lanes);
+    const int peer = p.owner(p.first, lane);
+    const int slot = peer - p.first;
+    auto *flags = reinterpret_cast<long *>(io.local(s.ready, slot));
+    const auto r = p.range(lane);
+    for (size_t off = 0, part = 0; off < r.length; off += step, ++part) {
+      const size_t count = min(step, r.length - off);
+      char *dst = s.dst + r.begin + off;
+      char *from = io.local(s.payload(peer) + r.begin + off, slot);
+      if (w.parallel) {
+        if (is_thread_zero_in_wave()) s.wait(flags + part, peer, part);
+        __builtin_amdgcn_wave_barrier();
+        // All consuming lanes order their remote loads after the leader poll.
+        __threadfence_system();
+        const size_t bulk = broadcast_proxy_copy_ipc_wave(dst, from, count);
+        if (bulk < count) memcpy_wave<MemcpyKind::Get>(dst + bulk, from + bulk, count - bulk);
+      } else {
+        if (w.tid == 0) s.wait(flags + part, peer, part);
+        __syncthreads();
+        memcpy_wg<MemcpyKind::Get>(dst, from, count);
+      }
+    }
+  }
+}
+
+template <bool Mapped, typename LocalPtr>
+__device__ __noinline__ void bcast_pipeline_pxn(GDATeam *team, char *dst, const char *src, size_t bytes,
+                                               int root, long epoch, QueuePair *qps, int rows,
+                                               ActiveWFInfo &wf, LocalPtr local_ptr, const int *owners) {
+  const PxnBroadcastPlan<Mapped> p(root, bytes, team->proxy_data_route_sequence + team->pool_index_, owners);
+  const PxnBroadcastThreads w(p.lanes);
+  long *input = team->bcast_pSync + constmem.num_pes;
+  const PxnBroadcastState s{dst, src, root, epoch, input, input + 1, input + 2};
+  const int row = p.width == constmem.num_pes ? 0 : team->pool_index_ % rows;
+  const PxnBroadcastTransport<LocalPtr> io{qps, wf, rows, row, local_ptr};
+  const int mine = p.local_lane();
+  // Finish previous accesses on every writer before IPC reads or NIC writes.
+  __threadfence_system();
+  __syncthreads();
+  if (p.first == p.root_first) {
+    bcast_stage_wg_pxn(p, s, io, mine, w.tid);
+  } else if (mine >= 0 && w.tid == 0) {
+    io.pull(p, s, mine);
+  }
+  bcast_distribute_wg_pxn(p, s, w, io, mine);
+  if (p.width == constmem.num_pes) {
+    // internal_sync_wg joins the WG but its direct path has no entry fence.
+    __threadfence_system();
+  } else if (p.first == p.root_first && mine >= 0 && w.tid == 0) {
+    io.template notify<true>(p, s, mine);
+  }
+  // No access to the output or plan until the caller's completion barrier.
+  // internal_world_proxy_sync_wg starts with a system fence and a WG join.
+}
+
+}  // namespace
+
 __device__ void GDAContext::broadcastmem_wg_das(rocshmem_team_t team, void *dst, const void *src, int nelems,
                                                 int pe_root) {
   auto *team_obj = reinterpret_cast<GDATeam *>(team);
   const auto *info = team_obj->tinfo_wrt_world;
+  if (constmem.pxn_enabled && (pe_root < 0 || pe_root >= team_obj->num_pes || nelems < 0)) {
+    LOGD_ERROR_ABORT("PXN broadcast invalid root=%d or byte count=%d", pe_root, nelems);
+  }
   const int root = team_obj->get_pe_in_world(pe_root);
   long *p_sync = team_obj->bcast_pSync;
 
   if (internal_try_collective_pxn(team_obj, info->pe_start, info->stride, team_obj->num_pes, "broadcast",
       [&] __device__() {
-        if (proxy::SelectProxyCollectiveLayout(team_obj, info->pe_start, info->stride, team_obj->num_pes) ==
-            proxy::ProxyCollectiveLayout::None) {
-          return false;
+        const auto layout = proxy::SelectProxyCollectiveLayout(team_obj, info->pe_start, info->stride, team_obj->num_pes);
+        using Kind = PxnBroadcastAlgorithm;
+        __shared__ int owners[ROCSHMEM_PROXY_PLAN_CAPACITY];
+        const Kind kind = bcast_select_pxn(team_obj, layout, root, nelems, owners);
+        if (kind == Kind::Unavailable) return false;
+        // Even the IPC-only completion barrier can drain the default QP row.
+        if (!qps || num_qps_per_pe == 0) {
+          LOGD_ERROR_ABORT("PXN broadcast requires a usable QP for completion");
         }
 
-        // This collective dispatcher publishes input and owns epoch advancement. The proxy
-        // implementation below only stages, transfers and distributes the payload.
-        internal_try_sync_pxn(team_obj, team_obj->barrier_pSync, ThreadScope::wg);
         ActiveWFInfo wf_info(ctx_id_, ThreadScope::wg);
         const int64_t epoch = static_cast<int64_t>(team_obj->proxy_broadcast_sync_epoch);
-
-        if (nelems == 0) {
-          internal_proxy_sync_wg(team_obj, p_sync, wf_info, epoch);
-        } else if (!internal_broadcast_wg_pxn(team_obj, static_cast<char *>(dst),
-                                                        static_cast<const char *>(src), nelems, root,
-                                                        info->pe_start, info->stride, team_obj->num_pes, p_sync,
-                                                        wf_info, epoch, team_obj->pool_index_ % num_qps_per_pe)) {
-          LOGD_ERROR_ABORT("PXN broadcast has no usable proxy route");
+        if (kind != Kind::Legacy) {
+          const auto local = [this] __device__(const void *addr, int slot) { return get_local_ptr(addr, slot); };
+          auto *out = static_cast<char *>(dst);
+          const auto *in = static_cast<const char *>(src);
+          if (kind == Kind::Mapped) {
+            bcast_pipeline_pxn<true>(team_obj, out, in, nelems, root, epoch, qps, num_qps_per_pe, wf_info, local, owners);
+          } else {
+            bcast_pipeline_pxn<false>(team_obj, out, in, nelems, root, epoch, qps, num_qps_per_pe, wf_info, local, nullptr);
+          }
+          // No owner may reuse its output or epoch until all consumers finish.
+          if (kind == Kind::Local) {
+            internal_sync_wg(constmem.my_pe, 0, 1, team_obj->num_pes, p_sync, wf_info);
+          } else {
+            internal_proxy_sync_wg(team_obj, p_sync, wf_info, epoch + proxy::TeamBroadcastPhaseCount(team_obj) - 1);
+          }
+          if (is_thread_zero_in_block()) team_obj->proxy_data_route_sequence++;
+        } else {
+          internal_try_sync_pxn(team_obj, team_obj->barrier_pSync, ThreadScope::wg);
+          if (nelems == 0) {
+            internal_proxy_sync_wg(team_obj, p_sync, wf_info, epoch);
+          } else if (!internal_broadcast_wg_pxn(team_obj, static_cast<char *>(dst),
+                                                static_cast<const char *>(src), nelems, root,
+                                                info->pe_start, info->stride, team_obj->num_pes, p_sync,
+                                                wf_info, epoch, team_obj->pool_index_ % num_qps_per_pe)) {
+            LOGD_ERROR_ABORT("PXN broadcast has no usable proxy route");
+          }
         }
 
         if (is_thread_zero_in_block()) {
