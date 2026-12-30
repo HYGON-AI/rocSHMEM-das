@@ -455,7 +455,7 @@ __device__ __forceinline__ void put_asm([[maybe_unused]] uint8_t* src,
       break;
     }
     case 12: [[unlikely]] { // Note: The branch cannot be reached now.
-      int3 val96{*(reinterpret_cast<int3*>(src))};
+      [[maybe_unused]] int3 val96{*(reinterpret_cast<int3*>(src))};
 #if ROCSHMEM_ARCH_HYGON || defined (__gfx1100__)
       int32_t* val32_ptr = reinterpret_cast<int32_t*>(&val96);
       int32_t* dst32_ptr = reinterpret_cast<int32_t*>(dst);

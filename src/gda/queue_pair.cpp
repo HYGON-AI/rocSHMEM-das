@@ -64,7 +64,7 @@ QueuePair::QueuePair(struct ibv_pd* pd, int gda_provider) {
   static int wf_size = 0;
   int deviceId;
   CHECK_HIP(hipGetDevice(&deviceId));
-  
+
   if (wf_size == 0) {
     hipDeviceProp_t prop;
     CHECK_HIP(hipGetDeviceProperties(&prop, deviceId));
@@ -130,7 +130,10 @@ QueuePair::~QueuePair() {
   CHECK_ZERO(err, "ibv_dereg_mr (fetching_atomic)");
 
   allocator.deallocate((void*)nonfetching_atomic);
-  hipHostFree(fetching_atomic);
+  const hipError_t status = hipHostFree(fetching_atomic);
+  if (status != hipSuccess) {
+    LOG_ERROR("hipHostFree(fetching_atomic) failed: %s", hipGetErrorString(status));
+  }
 
   fetching_atomic_freelist->~FreeListT();
   allocator.deallocate((void*)fetching_atomic_freelist);

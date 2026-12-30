@@ -39,8 +39,6 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR AND
   message(FATAL_ERROR "In-source build")
 endif()
 
-add_compile_options(-Wno-return-type -Wno-unused-result)
-
 ###############################################################################
 # CONFIGURATION OPTIONS
 ###############################################################################
@@ -142,8 +140,11 @@ if(NOT ROCSHMEM_MAX_BLOCK_THREADS STREQUAL "")
   )
 endif()
 
+# Older ROCMChecks callbacks emit messages during GoogleTest's C compiler setup.
+if(BUILD_UNIT_TESTS AND NOT DEFINED ENV{ROCMCHECKS_WARN_TOOLCHAIN_VAR})
+  set(ENV{ROCMCHECKS_WARN_TOOLCHAIN_VAR} OFF)
+endif()
 find_package(ROCM PATHS ${ROCM_PATH})
-set(ROCMCHECKS_WARN_TOOLCHAIN_VAR OFF)
 # QUIET: DTK merges ROCmCMakeBuildTools modules into the ROCm package itself,
 # so find_package(ROCM) already provides include(ROCMCreatePackage) etc.
 find_package(ROCmCMakeBuildTools QUIET)
@@ -290,6 +291,9 @@ endif()
 set(GPU_TARGETS "${SUPPORTED_GPUS}" CACHE STRING "GPU architectures to compile for" FORCE)
 
 message(STATUS "Compiling for ${GPU_TARGETS}")
+
+# Apply the DTK warning suppression to C++ targets, including GoogleTest.
+add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-Wno-return-type-void-func>")
 
 ###############################################################################
 # CREATE ROCSHMEM LIBRARY

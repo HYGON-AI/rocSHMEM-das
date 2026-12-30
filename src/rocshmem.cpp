@@ -249,6 +249,9 @@ static void setFilesLimit() {
 #elif defined(USE_RO) && defined(USE_IPC)
   BackendType type = select_backend_type(comm, nullptr);
   switch (type) {
+  case BackendType::GDA_BACKEND:
+    LOG_ERROR_EXIT("GDA backend is not enabled in this build");
+    break;
   case BackendType::RO_BACKEND:
     LOG_INFO("Initializing RO backend using MPI");
     CHECK_HIP(hipHostMalloc(&backend, sizeof(ROBackend)));
@@ -263,6 +266,9 @@ static void setFilesLimit() {
 #elif defined(USE_GDA) && defined(USE_IPC)
   BackendType type = select_backend_type(comm, nullptr);
   switch (type) {
+  case BackendType::RO_BACKEND:
+    LOG_ERROR_EXIT("RO backend is not enabled in this build");
+    break;
   case BackendType::GDA_BACKEND:
     LOG_INFO("Initializing GDA backend using MPI\n");
     CHECK_HIP(hipHostMalloc(&backend, sizeof(GDABackend)));
@@ -403,6 +409,9 @@ static void setFilesLimit() {
 #elif defined(USE_RO) && defined(USE_IPC)
   BackendType type = select_backend_type(MPI_COMM_NULL, bootstrap);
   switch (type) {
+  case BackendType::GDA_BACKEND:
+    LOG_ERROR_EXIT("GDA backend is not enabled in this build");
+    break;
   case BackendType::RO_BACKEND:
     LOG_INFO("Initializing RO backend with TCP bootstrapping");
     library_init_subcomm(bootstr, bootstr->getNranks(), bootstr->getRank());
@@ -416,6 +425,9 @@ static void setFilesLimit() {
 #elif defined(USE_GDA) && defined(USE_IPC)
   BackendType type = select_backend_type(MPI_COMM_NULL, bootstrap);
   switch (type) {
+  case BackendType::RO_BACKEND:
+    LOG_ERROR_EXIT("RO backend is not enabled in this build");
+    break;
   case BackendType::GDA_BACKEND:
     LOG_INFO("Initializing GDA backend with TCP bootstrapping\n");
     CHECK_HIP(hipHostMalloc(&backend, sizeof(GDABackend)));
