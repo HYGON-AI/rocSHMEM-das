@@ -1067,7 +1067,7 @@ namespace rocshmem
     }
     int usableGpuCount = gpuCount < kfdGpuCount ? gpuCount : kfdGpuCount;
     for (int gpu = 0; gpu < usableGpuCount; gpu++) {
-      struct mkfd_ioctl_regs_op_args args = {0};
+      struct mkfd_ioctl_regs_op_args args{};
       args.gpu_id = kfdIds[gpu];
       args.read = true;
       args.reg = REG_SOCKET_ID;
@@ -1105,7 +1105,16 @@ namespace rocshmem
     std::string nicName;
     for (int i = 0; i < static_cast<int>(closestNicId.size()); i++) {
       char busId[64] = {0};
-      hipDeviceGetPCIBusId(busId, sizeof(busId), i);
+      const hipError_t status = hipDeviceGetPCIBusId(busId, sizeof(busId), i);
+      if (status != hipSuccess) {
+        if (i == gpuIndex) {
+          LOG_ERROR_EXIT("Failed to get PCI Bus ID for HIP device %d: %s", i,
+                         hipGetErrorString(status));
+        }
+        LOG_WARN("Failed to get PCI Bus ID for HIP device %d: %s", i,
+                 hipGetErrorString(status));
+        continue;
+      }
       std::string busStr(busId);
       auto it = map.find(busStr);
       if (it == map.end()) {

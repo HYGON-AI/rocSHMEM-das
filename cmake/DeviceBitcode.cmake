@@ -86,6 +86,7 @@ set(BITCODE_GPU_ARCHS_FULL "${_BITCODE_FULL_LIST}" CACHE STRING
 set(BITCODE_COMPILE_FLAGS_BASE
     -Wall
     -Wextra
+    -Wno-return-type-void-func
     -x hip
     --cuda-device-only
     -std=c++17

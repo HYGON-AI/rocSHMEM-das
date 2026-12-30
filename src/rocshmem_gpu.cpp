@@ -2303,7 +2303,7 @@ __device__ uint32_t rocshmem_ctx_num_qps_per_pe(rocshmem_ctx_t ctx) {
   return static_cast<GDAContext*>(ctx.ctx_opaque)->get_num_qps_per_pe();
 #endif
 
-  LOGD_API("device::ctx_num_qps_per_pe (ctx=%zd) not implemented for GDA_MLX5\n", ctx.ctx_opaque);
+  LOGD_API("device::ctx_num_qps_per_pe (ctx=%zd) is only implemented for GDA_MLX5\n", ctx.ctx_opaque);
   return 0;
 }
 
@@ -2312,7 +2312,7 @@ __device__ uint32_t rocshmem_ctx_num_qps_per_pe() {
   return static_cast<GDAContext*>(ROCSHMEM_CTX_DEFAULT.ctx_opaque)->get_num_qps_per_pe();
 #endif
 
-  LOGD_API("device::ctx_num_qps_per_pe (ctx=%zd) not implemented for GDA_MLX5\n", ROCSHMEM_CTX_DEFAULT.ctx_opaque);
+  LOGD_API("device::ctx_num_qps_per_pe (ctx=%zd) is only implemented for GDA_MLX5\n", ROCSHMEM_CTX_DEFAULT.ctx_opaque);
   return 0;
 }
 

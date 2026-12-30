@@ -180,7 +180,10 @@ class CollectiveLauncher {
         CHECK_HIP(hipEventDestroy(completion));
       }
       if (dev_wg_teams != nullptr) {
-        hipFree(dev_wg_teams);
+        const hipError_t status = hipFree(dev_wg_teams);
+        if (status != hipSuccess) {
+          LOG_ERROR("hipFree(dev_wg_teams) failed: %s", hipGetErrorString(status));
+        }
       }
     }
 

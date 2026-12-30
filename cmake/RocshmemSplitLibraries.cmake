@@ -95,7 +95,9 @@ foreach(_prop IN ITEMS
   endif()
 endforeach()
 
-target_compile_options(rocshmem_host PRIVATE --cuda-host-only -fPIC)
+# DTK can pass -msram-ecc to host-only compilations, where it is unused.
+target_compile_options(rocshmem_host PRIVATE --cuda-host-only -fPIC
+  -Wno-unused-command-line-argument)
 set_target_properties(rocshmem_host PROPERTIES
   OUTPUT_NAME rocshmem_host
   POSITION_INDEPENDENT_CODE ON)
